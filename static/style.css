@@ -538,6 +538,60 @@ body[data-theme="dark"] ::selection {
    （DOM 里仍然保留 .chapter-divider 元素，以后想换种样式随时可以再启用。） */
 .chapter-divider { display: none; }
 
+/* ==========================================================================
+   右侧滚动滑块（app.js「右侧滚动滑块」一节驱动）
+   --------------------------------------------------------------------------
+   正文区为了画面干净把原生滚动条藏掉了，长书里想快速挪位置只能一直滚滚轮。
+   这里补一个小滑块：平时完全不可见也不挡鼠标，鼠标贴近窗口右边缘才淡入，
+   拖一下就能跳到全文任意位置。
+   ========================================================================== */
+.scroll-rail {
+  position: absolute;
+  top: 6px;
+  right: 0;
+  bottom: 6px;
+  width: 13px;                  /* 鼠标命中区，够宽好抓，又不会挡住正文 */
+  z-index: 45;                  /* 顶栏 40、下拉菜单 70、弹窗 80 之间 */
+  opacity: 0;
+  pointer-events: none;         /* 藏起来时绝不吃鼠标事件 */
+  transition: opacity 0.16s ease;
+}
+.scroll-rail.show { opacity: 1; pointer-events: auto; }
+
+/* 浮出时给一条极淡的轨道，暗示"这里可以拖"；平时（未 show）完全不画 */
+.scroll-rail.show::before {
+  content: "";
+  position: absolute;
+  right: 4px;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.12);
+}
+
+.scroll-thumb {
+  position: absolute;
+  right: 3.5px;
+  width: 7px;
+  height: 0;                    /* 由 app.js 按内容比例算 */
+  border-radius: 999px;
+  background: var(--text-soft);
+  opacity: 0.5;
+  transition: opacity 0.15s ease, background 0.15s ease, width 0.15s ease,
+              right 0.15s ease;
+}
+.scroll-rail:hover .scroll-thumb { opacity: 0.75; }
+.scroll-rail.dragging .scroll-thumb {
+  width: 9px;
+  right: 2.5px;
+  background: var(--accent);
+  opacity: 0.95;
+}
+/* 拖动滑块时页面不要跟着选中文字（app.js 另外也清了 user-select） */
+.scroll-rail.dragging { cursor: grabbing; }
+.scroll-rail { cursor: pointer; }
+
 /* 单章阅读的章末翻页条：平时隐藏（连续滚动不需要），
    开启「单章阅读」后才出现在每一章末尾（上一章 / 下一章 / 第 N 章）。 */
 .chapter-nav { display: none; }
@@ -1126,6 +1180,59 @@ body[data-theme="dark"] #theme-dark {
   line-height: 1.6;
   color: var(--text-soft);
 }
+/* ---------- 引擎切换（云端 / 本地）：分段控件 ---------- */
+.seg-ctl {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+.seg-ctl button {
+  padding: 7px 16px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 13px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background .15s ease, color .15s ease;
+}
+.seg-ctl button:hover { color: var(--text); }
+.seg-ctl button.active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .18);
+}
+
+/* 本地模型：状态点 + 只读值 */
+.llm-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--text-soft);
+}
+.llm-status .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-soft);
+  flex: 0 0 auto;
+}
+.llm-status.is-on .dot { background: var(--accent); box-shadow: 0 0 0 3px rgba(7,193,96,.16); }
+.llm-status.is-on b { color: var(--text); font-weight: 500; }
+.llm-status.is-off .dot { background: #d9534f; }
+.setting-value {
+  font-size: 13px;
+  color: var(--text-soft);
+  font-family: ui-monospace, Consolas, monospace;
+}
+#llm-local .setting-hint b { color: var(--text); font-weight: 600; }
+#llm-local .setting-actions { justify-content: flex-start; }
+
 .setting-actions {
   display: flex;
   justify-content: flex-end;
@@ -1195,4 +1302,274 @@ body[data-theme="dark"] #theme-dark {
   border-radius: 4px;
   background: var(--border);
   color: var(--text);
+}
+
+/* ==========================================================================
+   考试卷版面（四六级真题等）
+   --------------------------------------------------------------------------
+   原始 EPUB 是一整片扁平 <p>：Part / Section / Directions / 题干 / 选项 / 语篇
+   全长一个样，做精读时分不清哪句属于哪道题。tools/fix_exam_layout.py 会给这些
+   段落加上 exam-* class 并把「题干 + 4 个选项」包进 .exam-q 卡片，这里负责样式。
+
+   注意：这些规则只认 exam-* 这个前缀，且全部限定在 .reader-content 下，
+   普通书籍（没有这些 class）完全不受影响。
+   ========================================================================== */
+
+/* ---- 卷首信息（在线收听提示 / 网址 / 套数）---- */
+.reader-content .exam-meta {
+  margin: 0 0 26px;
+  padding: 12px 14px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.reader-content .exam-meta-line {
+  margin: 0 0 6px;
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: var(--text-soft);
+  word-break: break-all;      /* 长网址要能折行，别把版面撑破 */
+  text-align: left;
+}
+.reader-content .exam-meta-line:last-child { margin-bottom: 0; }
+
+/* ---- Part 大标题：整份卷子的一级分隔 ---- */
+.reader-content .exam-part {
+  margin: 38px 0 18px;
+  padding-top: 16px;
+  border-top: 2px solid var(--border);
+  font-size: 1.16em;
+  font-weight: 700;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+  color: var(--accent);
+  text-align: left;
+}
+/* 第一道 Part 上面不要再顶一条横线（紧接卷首信息） */
+.reader-content .exam-part:first-of-type {
+  margin-top: 6px;
+  padding-top: 0;
+  border-top: none;
+}
+
+/* ---- Section 二级标题：左侧一道主色竖条 ---- */
+.reader-content .exam-section {
+  margin: 26px 0 12px;
+  padding-left: 10px;
+  border-left: 3px solid var(--accent);
+  font-size: 1.02em;
+  font-weight: 700;
+  line-height: 1.5;
+  text-align: left;
+}
+
+/* ---- Directions 说明文字：弱化，别和题目抢注意力 ---- */
+.reader-content .exam-directions {
+  margin: 0 0 16px;
+  padding: 10px 14px;
+  background: var(--surface);
+  border-left: 2px solid var(--border);
+  border-radius: 0 8px 8px 0;
+  font-size: 0.84em;
+  line-height: 1.75;
+  color: var(--text-soft);
+  text-align: left;
+}
+
+/* ---- 「Questions 1 to 4 are based on…」：居中的小提示 ---- */
+.reader-content .exam-qgroup {
+  margin: 24px 0 10px;
+  font-size: 0.84em;
+  line-height: 1.6;
+  color: var(--text-soft);
+  text-align: center;
+}
+
+/* ---- 一道题 = 一张卡片：题干 + 4 个选项 ---- */
+.reader-content .exam-q {
+  margin: 0 0 14px;
+  padding: 13px 16px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+/* 题干：加重点，和选项拉开差距。
+   text-indent 负值 + 等量 padding = 悬挂缩进，折行后不会顶到题号下面 */
+.reader-content .exam-q .exam-stem {
+  margin: 0 0 9px;
+  padding-left: 1.6em;
+  text-indent: -1.6em;
+  font-weight: 600;
+  line-height: 1.75;
+  text-align: left;
+}
+.reader-content .exam-q .exam-opt {
+  margin: 0 0 3px;
+  padding-left: 1.6em;
+  text-indent: -1.6em;
+  line-height: 1.7;
+  text-align: left;
+  opacity: 0.9;
+}
+.reader-content .exam-q .exam-opt:last-of-type { margin-bottom: 0; }
+
+/* 卡片里的对照译文：贴着它自己的那一行，不要用正文里的大间距 */
+.reader-content .exam-q .seg-zh,
+.reader-content .exam-statements .seg-zh,
+.reader-content .exam-passage .seg-zh {
+  margin: 1px 0 8px;
+  font-size: 0.86em;
+  line-height: 1.65;
+}
+.reader-content .exam-q .exam-opt + .seg-zh { margin-top: -1px; }
+
+/* ---- Section B 的 10 条陈述（36. … 45.）---- */
+.reader-content .exam-statements {
+  margin: 18px 0 24px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border);
+}
+.reader-content .exam-stmt {
+  margin: 0 0 10px;
+  padding-left: 2.2em;
+  text-indent: -2.2em;
+  line-height: 1.75;
+  text-align: left;
+}
+
+/* ---- 选词填空的词库：两列对齐（原文用制表符分隔，靠 pre + tab-size 保住列位）---- */
+.reader-content .exam-bank {
+  margin: 18px 0 24px;
+  padding: 12px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow-x: auto;            /* 极窄屏时允许横向滚动，不硬折行破版 */
+}
+.reader-content .exam-bank-row {
+  margin: 0 0 4px;
+  /* 左内边距 12px = 下面那行中文译文（.seg-zh）的 padding-left，
+     这样英文和中文的起点完全一致，两行才能叠在同一个纵向位置上 */
+  padding-left: 12px;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace;
+  font-size: 0.9em;
+  line-height: 1.9;
+  text-align: left;
+}
+
+/* 词库的两列：英文（.seg.bank-split）和它下面的中文（.seg-zh-bank）用**同一套**网格，
+   列宽各占一半、间距相同 → 中文的 "I) 免除" 正好落在英文 "I) exemption" 下面。
+   切格子由 app.js 的 splitBankCells() 在渲染时做，原文和 data-i 都没动。
+   只有真正切成两格的行才加 .bank-split（单词行如 "H) entails" 保持普通排版）。 */
+.reader-content .exam-bank-row .seg.bank-split,
+.reader-content .exam-bank-row + .seg-zh-bank {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  column-gap: 1.4em;
+  align-items: baseline;
+}
+/* 中文那行还带着 .seg-zh 的 2px 左侧竖线，会把文字再往右推 2px；
+   这里把 padding 从 12 收到 10，凑回和英文完全一致的 12px 起点 */
+.reader-content .exam-bank-row + .seg-zh.seg-zh-bank { padding-left: 10px; }
+
+.reader-content .exam-bank-row .bk-cell,
+.reader-content .exam-bank-row + .seg-zh-bank .bk-cell {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.reader-content .exam-bank-row:last-of-type { margin-bottom: 0; }
+
+/* ---- 语篇正文：左侧细线区分「原文」与「题目」 ---- */
+.reader-content .exam-passage {
+  margin: 4px 0 22px;
+  padding-left: 14px;
+  border-left: 2px solid var(--border);
+}
+.reader-content .exam-passage-title {
+  margin: 4px 0 14px;
+  font-size: 1.02em;
+  font-weight: 700;
+  line-height: 1.55;
+  text-align: left;
+}
+/* Section B 的 A) B) C)… 段落：字母悬挂在最左，正文整齐对齐 */
+.reader-content .exam-para {
+  margin: 0 0 10px;
+  padding-left: 1.75em;
+  text-indent: -1.75em;
+  line-height: 1.8;
+  /* 试卷正文用左对齐：两端对齐会把短行拉出很宽的词间距，做题时反而碍眼 */
+  text-align: left;
+}
+.reader-content .exam-text {
+  margin: 0 0 10px;
+  line-height: 1.8;
+  text-align: left;
+}
+
+/* 标题类（Part / Section）不显示译文：本来就是「Section B」这种短标签，
+   对照模式里再补一行「B部分」纯属噪音。句子级标题（Passage 标题）保留译文。 */
+.reader-content .exam-part + .seg-zh,
+.reader-content .exam-section + .seg-zh { display: none; }
+
+/* ---- 选词填空：把裸题号画成真卷子那样的填空横线 ----
+   原文里空位只是一个数字（"…the proposals 26 caps on…"），这里给它一条下划线，
+   一眼能看出「这里要填一个词」。数字仍然保留（对应词库的题号）。
+   由 app.js 的 examBlankRanges() / buildSegHtml() 生成，只作用于 .exam-cloze 段落。 */
+.reader-content .exam-blank {
+  display: inline-block;
+  min-width: 2.3em;
+  margin: 0 2px;
+  padding: 0 0.3em 1px;
+  border-bottom: 1.5px solid var(--text-soft);
+  color: var(--accent);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  line-height: 1.25;
+}
+/* 选词填空的正文段落：行距稍松一点，横线不会挤到下一行 */
+.reader-content .exam-cloze {
+  line-height: 2.05;
+  margin-bottom: 12px;
+}
+
+/* ---- 图片双语翻译：英文下方一行加粗中文小字（app.js renderImageZh 生成）----
+   原图不动、无贴纸边框；小字底色由 JS 采样图片背景色内联设置，
+   这里的半透明底只是采样失败时的兜底。原文模式下整层隐藏。 */
+.reader-content .img-zh-wrap {
+  position: relative;
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin: 1em auto;
+  line-height: 0;
+}
+.reader-content .img-zh-wrap img { margin: 0; }
+.reader-content .img-zh-layer {
+  position: absolute;
+  inset: 0;
+  display: none;
+  pointer-events: none;
+}
+.reader-content.img-zh-on .img-zh-layer { display: block; }
+.reader-content .img-zh-label {
+  position: absolute;
+  width: max-content;
+  padding: 0 1px;
+  /* 小字用无衬线粗体（800），不要正文的宋体；字号由 app.js 按英文行高×0.55 动态设定。
+     line-height 压到 1.12，中文才塞得进英文行之间的空隙，不会盖住下一行。 */
+  font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans SC",
+               "Source Han Sans SC", "Hiragino Sans GB", sans-serif;
+  font-weight: 800;
+  font-size: 12px; /* JS 会覆盖；这里只是加载瞬间的兜底 */
+  line-height: 1.12;
+  letter-spacing: 0.01em;
+  color: #111;
+  background: rgba(255, 255, 255, 0.9); /* 正常情况 JS 会换成原图实测底色 */
+  white-space: nowrap;
+  word-break: keep-all;
+  border-radius: 1px;
 }

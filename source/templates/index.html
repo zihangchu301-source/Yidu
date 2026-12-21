@@ -128,6 +128,13 @@
 
   <!-- 正文区域：app.js 会把章节 HTML 注入到这里 -->
   <main id="reader-content" class="reader-content"></main>
+
+  <!-- 右侧滚动滑块：平时完全隐藏，鼠标贴近窗口右边缘才淡入。
+       拖动它（或点轨道空白处）可以快速跳到全文任意位置，不用一直滚滚轮。
+       逻辑见 app.js「右侧滚动滑块」一节，样式见 style.css 同名小节。 -->
+  <div id="scroll-rail" class="scroll-rail" aria-hidden="true">
+    <div id="scroll-thumb" class="scroll-thumb"></div>
+  </div>
 </section>
 
 <!-- ==================== 三、选中文字后的浮动操作栏 ==================== -->
@@ -276,39 +283,119 @@
       </div>
     </div>
 
-    <!-- ---- 翻译模型：选厂商 + 填 API（保存后写进 config.ini 并立即生效）---- -->
+    <!-- ---- 翻译模型：云端 / 本地切换（保存后写进 config.ini 并立即生效）---- -->
     <div class="setting-section">翻译模型</div>
     <div class="setting-row">
-      <span>厂商</span>
-      <select id="llm-provider" class="setting-input setting-input-sm">
-        <option value="deepseek">DeepSeek</option>
-        <option value="openai">OpenAI</option>
-        <option value="moonshot">Kimi（Moonshot）</option>
-        <option value="qwen">通义千问</option>
-        <option value="zhipu">智谱 GLM</option>
-        <option value="custom">自定义</option>
-      </select>
+      <span>引擎</span>
+      <div class="seg-ctl" id="llm-engine" role="tablist">
+        <button type="button" data-engine="cloud" class="active">云端 API</button>
+        <button type="button" data-engine="local">本地模型</button>
+      </div>
     </div>
-    <div class="setting-row">
-      <span>API Key</span>
-      <input id="llm-api-key" class="setting-input" type="password"
-             placeholder="填你的 API Key" autocomplete="off">
+
+    <!-- 云端 -->
+    <div id="llm-cloud">
+      <div class="setting-row">
+        <span>厂商</span>
+        <select id="llm-provider" class="setting-input setting-input-sm">
+          <option value="deepseek">DeepSeek</option>
+          <option value="openai">OpenAI</option>
+          <option value="moonshot">Kimi（Moonshot）</option>
+          <option value="qwen">通义千问</option>
+          <option value="zhipu">智谱 GLM</option>
+          <option value="custom">自定义</option>
+        </select>
+      </div>
+      <div class="setting-row">
+        <span>API Key</span>
+        <input id="llm-api-key" class="setting-input" type="password"
+               placeholder="填你的 API Key" autocomplete="off">
+      </div>
+      <div class="setting-row">
+        <span>Base URL</span>
+        <input id="llm-base-url" class="setting-input"
+               placeholder="https://…/v1" autocomplete="off">
+      </div>
+      <div class="setting-row">
+        <span>模型名</span>
+        <input id="llm-model" class="setting-input"
+               placeholder="deepseek-chat" autocomplete="off">
+      </div>
+      <p class="setting-hint" id="llm-cloud-hint">选「厂商」会自动填好地址和模型名（也可以手动改）。保存后写进 config.ini，立即生效、不用重启。</p>
     </div>
-    <div class="setting-row">
-      <span>Base URL</span>
-      <input id="llm-base-url" class="setting-input"
-             placeholder="https://…/v1" autocomplete="off">
+
+    <!-- 本地 -->
+    <div id="llm-local" hidden>
+      <div class="setting-row">
+        <span>模型</span>
+        <select id="llm-local-model" class="setting-input setting-input-sm"></select>
+      </div>
+      <div class="setting-row">
+        <span>服务状态</span>
+        <span class="llm-status" id="llm-local-status"><i class="dot"></i><b>检查中…</b></span>
+      </div>
+      <div class="setting-row">
+        <span>服务地址</span>
+        <span class="setting-value" id="llm-local-url">http://127.0.0.1:8080/v1</span>
+      </div>
+      <p class="setting-hint" id="llm-local-hint">
+        本地模型跑在自己电脑上：<b>不联网、不花钱、不占 API 额度</b>。
+        打开软件时自动加载（约 8 秒），关闭软件自动退出。
+      </p>
+      <div class="setting-actions" style="padding: 6px 20px 0">
+        <button id="llm-local-start" class="btn-text">启动本地服务</button>
+      </div>
     </div>
-    <div class="setting-row">
-      <span>模型名</span>
-      <input id="llm-model" class="setting-input"
-             placeholder="deepseek-chat" autocomplete="off">
-    </div>
-    <p class="setting-hint">选「厂商」会自动填好地址和模型名（也可以手动改）。保存后写进 config.ini，立即生效、不用重启。</p>
     <div class="setting-actions">
       <button id="llm-test" class="btn-text">测试连接</button>
       <button id="llm-save" class="btn-primary">保存</button>
     </div>
+
+    <!-- ---- 查词（词典）：和全文翻译分开，默认走云端才有音标/词性 ---- -->
+    <div class="setting-section">查词（词典）</div>
+    <div class="setting-row">
+      <span>查词引擎</span>
+      <select id="lookup-engine" class="setting-input setting-input-sm">
+        <option value="cloud">云端（有音标、词性）</option>
+        <option value="same">跟随翻译引擎</option>
+      </select>
+    </div>
+    <div id="lookup-cloud">
+      <div class="setting-row">
+        <span>厂商</span>
+        <select id="lookup-provider" class="setting-input setting-input-sm">
+          <option value="deepseek">DeepSeek</option>
+          <option value="openai">OpenAI</option>
+          <option value="moonshot">Kimi（Moonshot）</option>
+          <option value="qwen">通义千问</option>
+          <option value="zhipu">智谱 GLM</option>
+          <option value="custom">自定义</option>
+        </select>
+      </div>
+      <div class="setting-row">
+        <span>API Key</span>
+        <input id="lookup-api-key" class="setting-input" type="password"
+               placeholder="填查词用的 API Key" autocomplete="off">
+      </div>
+      <div class="setting-row">
+        <span>Base URL</span>
+        <input id="lookup-base-url" class="setting-input"
+               placeholder="https://…/v1" autocomplete="off">
+      </div>
+      <div class="setting-row">
+        <span>模型名</span>
+        <input id="lookup-model" class="setting-input"
+               placeholder="deepseek-chat" autocomplete="off">
+      </div>
+      <div class="setting-actions" style="padding: 6px 20px 0">
+        <button id="lookup-test" class="btn-text">测试查词连接</button>
+      </div>
+    </div>
+    <p class="setting-hint">
+      点词查词典走这里，<b>和上面「全文翻译」用的引擎互不影响</b>。
+      全文翻译用本地模型（快、免费）时，查词仍走云端，才有音标、词性和例句；
+      选「跟随翻译引擎」则本地模型只会给一句译文。
+    </p>
   </div>
 </div>
 

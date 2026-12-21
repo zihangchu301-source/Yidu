@@ -196,6 +196,15 @@ class Store:
                     PRIMARY KEY (kind, key)
                 );
 
+                -- ⑪ 图片翻译缓存：图片内容 hash → 识别出的英文/中文/坐标 JSON。
+                --    空数组也存（纯照片图），免得每次打开都重复调用视觉模型花钱。
+                --    和翻译缓存一样只存本机、不同步（见 docs/cloud-sync.md 的取舍）。
+                CREATE TABLE IF NOT EXISTS image_translations (
+                    image_key  TEXT PRIMARY KEY,   -- 图片字节的 sha256
+                    items      TEXT,               -- JSON 数组（可为空数组）
+                    updated_at TEXT
+                );
+
                 -- ⑩ 删除墓碑：本地删掉的行不能凭空消失，否则下次同步会从云端"复活"。
                 CREATE TABLE IF NOT EXISTS sync_tombstone (
                     kind       TEXT NOT NULL,
@@ -592,6 +601,33 @@ class Store:
                 "INSERT OR REPLACE INTO phrase_cache (text_hash, source, translated, updated_at) "
                 "VALUES (?, ?, ?, ?)",
                 (text_hash, source, translated, _now()),
+            )
+            self._conn.commit()
+
+    # ==================================================================
+    # ⑪ 图片翻译缓存
+    # ==================================================================
+    def get_image_translation(self, image_key: str):
+        """命中返回 items 列表（空列表 = 这张图没文字）；没缓存过返回 None。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT items FROM image_translations WHERE image_key = ?",
+                (image_key,),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            items = json.loads(row["items"] or "[]")
+        except Exception:
+            return None
+        return items if isinstance(items, list) else None
+
+    def set_image_translation(self, image_key: str, items: list) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO image_translations "
+                "(image_key, items, updated_at) VALUES (?, ?, ?)",
+                (image_key, json.dumps(items, ensure_ascii=False), _now()),
             )
             self._conn.commit()
 

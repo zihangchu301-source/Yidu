@@ -1,36 +1,28 @@
-
-# ===== Android 构建 =====
-# ===== Python 缓存 =====
-# ===== 构建产物 =====
-# ===== 桌面版打包产物 / 本地文件（仓库并到 D:/EPUBReader 后新增）=====
-# ===== 系统文件 =====
 # ===== 隐私 / 个人数据（绝不上传）=====
-*.aab
-*.apk
+config.ini
+config.*.ini
+!config.example.ini
+state/
+static/books/
+backup/
+local-llm/
+docs/云端凭据*.md
+docs/*凭据*
+state/cloud-credentials.txt
+.env
+.env.*
+*.key
+*.pem
 *.jks
 *.keystore
-*.pyc
-*.pyo
-.DS_Store
-.venv/
-Desktop.ini
-EPUBReader.exe
-README.txt
-Thumbs.db
-__pycache__/
-android/.gradle/
-android/app/build/
-android/app/src/main/assets/static/
-android/app/src/main/assets/templates/
-android/app/src/main/assets/version.json
-android/app/src/main/python/
 android/app/yidu-release.jks
-android/build/
-android/captures/
 android/local.properties
-backup/
-config.ini
-docs/云端凭据*.md
+
+# ===== 桌面版打包产物 / 本地文件 =====
+EPUBReader.exe
+*.exe.bak*
+EPUBReader.exe.bak*
+README.txt
 source/*.spec
 source/build/
 source/dist/
@@ -41,5 +33,26 @@ source/make_icon.py
 source/state/
 source/static/
 source/version_info.txt
-state/
-static/books/
+
+# ===== Android 构建 =====
+*.aab
+*.apk
+android/.gradle/
+android/app/build/
+android/app/src/main/assets/static/
+android/app/src/main/assets/templates/
+android/app/src/main/assets/version.json
+android/app/src/main/python/
+android/build/
+android/captures/
+
+# ===== Python 缓存 =====
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# ===== 系统文件 =====
+.DS_Store
+Desktop.ini
+Thumbs.db

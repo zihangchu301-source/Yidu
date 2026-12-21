@@ -79,6 +79,13 @@ D:\EPUBReader/                       # 仓库根 = 桌面版运行目录
 2026-11-06 起源码模式也直接读 `D:\EPUBReader\static\`，所以**改完样式刷新页面就能看到，不用再同步 `source/static/`**。
 如果哪天用新 exe 覆盖了样式、想保住手工改动，把目标文件设只读即可（覆盖会抛 `PermissionError` 被忽略）。
 
+⚠️ **`index.html` 不在上面这条规则里**：exe 模式下 Flask 的模板目录是打包进 exe 的 `_MEIPASS\templates`，
+**改 `source/templates/index.html` 不重新打包完全不生效**（`static/` 却是读磁盘的，两者行为不一样）。
+2026-12-04 加右侧滚动滑块时踩过：模板里加了 `#scroll-rail`，但 exe 仍在用旧模板 → 元素为 null →
+`app.js` 顶层 `scrollRail.addEventListener` 抛错，**整个脚本停止执行**（表现为 `openBook` 报 `Cannot access 'tts' before initialization`）。
+处理方式：滑块改由 `app.js` 的 `ensureScrollRail()` 在运行时创建。以后往模板里加新元素，记得同步在 JS 里做"取不到就创建"的兜底，
+或者干脆重新打包 exe。
+
 ## 3. 架构一句话
 
 - **桌面**：Python Flask + pywebview，书/进度/划线存在电脑本地
@@ -147,6 +154,32 @@ CI 有发布自检（三个 asset 必须齐全）和并发排队，别随意删�
 
 **已完成**：1.0.29 发布（挖孔屏黑带根治：`layoutInDisplayCutoutMode=SHORT_EDGES`；更新流程改为只点一次 + 同版本不再拉起安装器），1.0.28 同色容器/安装包清理/版本号以系统为准，1.0.27 沉浸式，1.0.26 主题换浅色 + 黑条第一层根因。
 
+**2026-12-04 试卷类版面（四六级真题）**：`tools/fix_exam_layout.py` + `static/style.css` 末尾「考试卷版面」一节。
+
+- 问题：市面上的真题 EPUB 整份卷子都是扁平 `<p>`，Part / Section / Directions / 题干 / 选项 / 语篇全长一个样，做精读分不清哪句属于哪道题。
+- 做法：只给段落加 `exam-*` class 并把「题干 + B/C/D 选项」包进 `.exam-q` 卡片，**一个字都不改**。
+  `data-i` 与 seg 内文字一字不动是硬约束（译文和划线全靠它定位），脚本里有断言式设计，改之前先读文件头注释。
+- 用法：`python tools/fix_exam_layout.py --book <hash前缀>`（修已导入的书）/ `--epub X.epub`（修源文件，以后导入也好看）。幂等，重复跑会跳过；改动前自动留 `.bak`。
+- 已处理：`2026年06月六级真题第1/2/3套`（前两套已导入并译完，`ch_0.html` 就地改，译文和划线全部保留；三份源 EPUB 也已改好）。
+- **选词填空的「空」**：原文里空位只是一个裸数字（`…the proposals 26 caps on…`），脚本把词库前面那串正文标成 `.exam-cloze`；
+  前端 `renderSegText` 对 `.exam-cloze` 里的 26–35 两位题号渲染成 `<span class="exam-blank">`（下划线 + 主色），像真卷子。
+  **注意**：`renderSegText` 为此改成了「先算装饰区间（划线 / 填空），再统一生成 HTML」的 `buildSegHtml()`。
+  改这个函数要保证：① 普通书籍没有 `.exam-cloze` → 空格数与原来完全一致；② `mark.hl` 划线行为不变（已回归测试过）。
+- **词库两列 + 译文对齐**：不再用制表符对列（制表位受首列长度影响，永远对不齐）。
+  改成渲染时把 `"A) anywhere\tI) exemption"` 切成两格（`splitBankCells()`），
+  英文 `.seg.bank-split` 和下面中文 `.seg-zh-bank` 用**同一套** `grid-template-columns: 1fr 1fr`，
+  上下两行天然对齐（实测左右边缘误差 0px / 0.27px）。
+  只有切开两格的行才加 `.bank-split`；单单词行（`H) entails`）保持普通排版，
+  否则 grid 会把行内 `<mark>` 当成第二列，高亮块会被拉成一整条。
+
+**2026-12-04 右侧滚动滑块（快速拖动定位）**：`static/app.js`「右侧滚动滑块」一节 + `static/style.css` 同名小节。
+
+- 需求：正文区为了干净藏掉了原生滚动条，长书里想挪位置只能滚滚轮；用户要一个"平时藏着、鼠标靠近右边缘才出现、能拖着走"的滑块。
+- 实现：`#scroll-rail`（13px 命中区，`pointer-events:none` 且 `opacity:0`）+ 内部 `#scroll-thumb`（高度按 `clientHeight/scrollHeight` 算，最短 36px）。
+  鼠标进入窗口右侧 `RAIL_EDGE=52`px 才 `.show`；离开 `RAIL_HIDE_DELAY=900ms` 收起；拖滑块按比例改 `readerContent.scrollTop`，点轨道空白处跳到该位置。
+- **元素由 JS 创建（`ensureScrollRail()`），不依赖模板** —— 见下面坑 23。
+- 安卓不启用（`IS_ANDROID` 直接 return），触摸滚动不受影响。
+
 **待确认**：1.0.29 装好后顶部是否只剩挖孔那一个小黑点（和微信读书一致），并确认「检查更新」显示当前版本 1.0.29。
 
 **待办**：
@@ -210,3 +243,62 @@ unzip -p yidu.apk assets/version.json
 - 改完推 `main`，等 Actions 成功，把**带版本号的唯一链接**给用户；不要给会被缓存的固定链接
 - 用户偏好：直接给方案、先说风险与改动范围、文档简洁、参考图只作参考不照搬、不臆测系统原因
 - 产出文件不要放 C 盘（用户明确要求 D/E 盘）
+
+## 12. 图片双语翻译（2026-12-21 新增）
+
+- 需求：图表里的英文保持原样，每行英文正下方叠一行加粗中文小字；不设专门按钮，
+  点「对照」或「中文」时本章图片自动一起翻译，切回「原文」隐藏中文小字层。
+- 模型分工：正文继续本地 Hy-MT2；图片走云端视觉模型，凭据复用 [lookup] 查词配置，
+  只把模型名切到 `[vision] model`（默认 `deepseek-v4-flash-vision-exp`，
+  config.py 的 `ensure_vision_section()` 会给老 config.ini 自动补 [vision] 段）。
+- 后端：`POST /api/translate-image`（server.py，只接受
+  `/static/books/<hash>/assets/<文件>`，防目录穿越）→
+  `Translator.translate_image()` 发 base64 图片、要求模型返回
+  `{items:[{en,zh,x,y,w,h}]}`（坐标为图片宽高百分比）→
+  结果按图片内容 sha256 存 `image_translations` 表（空结果也缓存，只存本机不同步）。
+- 前端：`static/app.js` 的 `processChapterImages()` / `renderImageZh()`，
+  模式切换与章节加载（append/prepend/reset）时触发；并发上限 2、跳过自然宽 <200px 的图、
+  失败静默跳过只打 console；小字底色用 canvas 采样图片背景色，复杂背景用半透明底。
+  样式在 `static/style.css` 末尾「图片双语翻译」一节。未改模板、未碰 span.seg/data-i 锚点。
+- 生效方式：源码启动（启动阅读器.bat）重启即生效；旧 exe 里是打包时的旧后端，
+  前端虽读磁盘 static，但 exe 没有新接口，图片翻译不会工作，需重新打包 exe；
+  安卓需 push 后等 CI 出新 APK（本次未 commit、未 push）。
+- 回退：本次改动未做 git commit（工作区原有未提交改动且无法干净分离），
+  完整 diff 在 `D:\EPUBReader-图片翻译.patch`，在项目根目录执行
+  `git apply -R D:\EPUBReader-图片翻译.patch` 即可回退本次改动。
+
+## 13. 2026-12-21 晚：图片双语重排 + 多实例后端修复
+
+**A. 截图「加载失败: Failed to fetch」的根因（app.py）**
+- 旧逻辑：新开的 exe 只要探测到 `127.0.0.1:5000` 有服务在应答，就**复用**它，自己不起后端。
+- 实测：先开实例 A → 再开实例 B（复用 A 的 5000）→ 关掉 A 的窗口 → A 的 Flask 跟着退出，
+  B 窗口还在但 5000 已无人监听，点什么都是 `Failed to fetch`（已用两个实例 100% 复现）。
+- 修复：**每个窗口自己起一个 Flask**；`cfg.port` 被占用就顺延到下一个空端口（`5000→5001…`，最多试 19 个）。
+  改的是 `source/app.py` 的启动段（不再有 `already_running` 复用分支）。打开多个窗口互不影响，
+  关掉哪个都不会让另一个变空壳。实测两实例分别监听 5000/5001，关 A 后 B 仍正常。
+
+**B. 图片双语排版重做（用户样图：英文大字不动 + 正下方小小的加粗中文，不要贴纸感）**
+- 旧版问题：① 提示词要求「逐行返回」，两行折行的词组被拆成「包括实物」+「社会转移」，
+  拼不成一句；② 视觉模型 y/h 偶尔偏 20~30px；③ 中文按英文框高 65% 放大 + `line-height:1.3`，
+  一行中文 18px 高而英文行间隙只有 10~20px，直接盖住下一行或原文。
+- 提示词改「按文字块，不按行」（`translator.translate_image`）：折成两行的词组合成一条、整块翻译，
+  `y+h` 是整块最后一行的底边；`h` 给整块高。缓存键改为 `v2:<sha256>`（旧行级缓存不再用；
+  `items=[]` 的空结果沿用旧键以免重新调用）。
+- 前端 `renderImageZh` 完全重写：canvas 读原图像素 → 低饱和深色像素的「真实文字行」检测，
+  把模型给的框吸附到实测行（标题/脚注/两行块的底边都按字形实测）→ 字号 = 实测行高×0.55，
+  并受「到下一行英文还剩多少空」限制（放不下自动缩）→ 中文无衬线 **font-weight:800**、
+  `line-height:1.12`、`white-space:nowrap`（`style.css` 的 `.img-zh-label`）。
+  底色取标签覆盖区域里**出现最多的颜色**（原图纸面底色，平涂处看不出底框），花背景才退回半透明底。
+- 不再出现「中文压住 Retail sales / China, % change / 下一行脚注」；长词组在整块第二行之下
+  用一条完整中文（`包括实物社会转移†`）。已用 Playwright 在真实页面对比两张问题图（608×627）验证，
+  并测了 480px 窄屏（字号随显示宽度等比缩小）与 原文↔对照 切换（图层 display 正确）。
+- 另改：`server.py`（v2 缓存键+空结果沿用）、`static/style.css`；没有动 `span.seg`/`data-i`/模板。
+
+**C. 备份 / 回退**
+- 改动前备份：`D:\EPUBReader\backup\before-bilingual-fix-20261221-2310\`
+  （含旧 exe、旧 app.py/translator.py/server.py/app.js/style.css/HANDOFF.md）。
+- 重新打包：在 `source` 下 `pyinstaller --noconfirm --clean EPUBReader.spec`，再把
+  `source\dist\EPUBReader.exe` 复制覆盖根目录 `EPUBReader.exe`。改完必须重启 exe（静态资源可热读，
+  Python 代码不会）。未 commit、未 push。
+- 图片翻译缓存：旧 v1 行保留不动；新版用 `v2:<sha256>` 键重新请求并落库（本机已生成 3 条 v2 正常结果）。
+  旧行不参与新版排版，留着不影响功能；以后想彻底清可 `DELETE FROM image_translations WHERE image_key NOT LIKE 'v2:%'`。

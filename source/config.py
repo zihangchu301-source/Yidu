@@ -66,6 +66,21 @@ class Config:
     summary_window: int
     temperature: float
 
+    # ---- [lookup] 查词（词典）引擎，与全文翻译解耦 ----
+    # engine = "cloud" 时查词固定走 cloud 那套（有音标/词性/例句）；
+    # engine = "same"  时跟随 [api]（本地翻译模型只有译文，没有词性）。
+    lookup_engine: str
+    lookup_api_key: str
+    lookup_base_url: str
+    lookup_model: str
+
+    # ---- [vision] 图片翻译（视觉模型），凭据默认复用 [lookup] ----
+    # 正文翻译走本地模型、查词走云端、图片翻译走云端视觉模型，三者解耦。
+    # api_key / base_url 留空 = 复用查词那套云端配置，只换模型名。
+    vision_model: str
+    vision_api_key: str
+    vision_base_url: str
+
     # ---- [server] ----
     host: str
     port: int
@@ -248,6 +263,110 @@ def _get(cp: configparser.ConfigParser, section: str, option: str, default, kind
     return value.strip() if kind is str else value
 
 
+_LOOKUP_SECTION_TEMPLATE = """
+[lookup]
+; ---- 查词（词典）用哪个引擎 ----
+; cloud = 固定走云端（有音标、词性、例句，推荐）
+; same  = 和上面的翻译引擎一样（本地翻译模型只会给译文，没有词性）
+engine     = cloud
+api_key    =
+base_url   = https://api.deepseek.com/v1
+model      = deepseek-chat
+"""
+
+
+def ensure_lookup_section(path: str) -> None:
+    """老 config.ini 没有 [lookup] 段时补一段（缺了只会退回“跟随翻译引擎”，不影响启动）。"""
+    try:
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            text = fh.read()
+        if "[lookup]" in text:
+            return
+        with open(path, "a", encoding="utf-8") as fh:
+            if not text.endswith("\n"):
+                fh.write("\n")
+            fh.write(_LOOKUP_SECTION_TEMPLATE)
+    except OSError:
+        pass
+
+
+def save_lookup_settings(path: str, engine: str, api_key: str,
+                         base_url: str, model: str) -> None:
+    """
+    把查词引擎写回 config.ini 的 [lookup] 段（按行替换，保留中文注释）。
+
+    和 save_api_settings 一个套路：configparser 写回会丢掉全部注释，
+    所以只改这几行的值。缺段时补一段新的。
+    """
+    ensure_lookup_section(path)
+
+    with open(path, "r", encoding="utf-8-sig") as f:
+        lines = f.readlines()
+
+    def _replace(key: str, value: str) -> bool:
+        in_sec = False
+        pattern = re.compile(r"^([ \t]*" + re.escape(key) + r"[ \t]*=[ \t]*)(.*)$")
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_sec = stripped == "[lookup]"
+                continue
+            if in_sec and pattern.match(line):
+                lines[i] = pattern.sub(lambda m: m.group(1) + value, line)
+                return True
+        return False
+
+    pairs = (("engine", engine), ("api_key", api_key),
+             ("base_url", base_url), ("model", model))
+    # 注意：不能用 any(...) —— any 会在第一个 True 处短路，
+    # 结果只有第一行（engine）被写进去，后面的 key/url/model 全丢。
+    changed = False
+    for k, v in pairs:
+        if _replace(k, v):
+            changed = True
+    if not changed:
+        # [lookup] 段存在但一个键都没有 —— 补在段尾
+        insert_at = len(lines)
+        in_sec = False
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                if in_sec:
+                    insert_at = i
+                    break
+                in_sec = stripped == "[lookup]"
+        lines[insert_at:insert_at] = [f"{k} = {v}\n" for k, v in pairs]
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+
+
+_VISION_SECTION_TEMPLATE = """
+[vision]
+; ---- 图片翻译（图表里的英文 → 中文小字）用哪个视觉模型 ----
+; 凭据默认复用上面 [lookup] 查词那套云端配置，这里通常只填模型名。
+; api_key / base_url 留空 = 复用 [lookup]；填了则以这里为准。
+model      = deepseek-v4-flash-vision-exp
+api_key    =
+base_url   =
+"""
+
+
+def ensure_vision_section(path: str) -> None:
+    """老 config.ini 没有 [vision] 段时补一段（缺了只会用默认值，不影响启动）。"""
+    try:
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            text = fh.read()
+        if "[vision]" in text:
+            return
+        with open(path, "a", encoding="utf-8") as fh:
+            if not text.endswith("\n"):
+                fh.write("\n")
+            fh.write(_VISION_SECTION_TEMPLATE)
+    except OSError:
+        pass
+
+
 _CLOUD_SECTION_TEMPLATE = """
 [cloud]
 ; ---- 账号与云端同步（留空也能正常读书，只是不能跨设备同步）----
@@ -296,6 +415,8 @@ def load_config(path: str | None = None) -> Config:
         raise ConfigError(f"未找到配置文件：{path}\n请先填写 config.ini。")
 
     ensure_cloud_section(path)   # 老配置自动补 [cloud] 段（缺了就用默认值，不影响启动）
+    ensure_lookup_section(path)  # 老配置自动补 [lookup] 段（查词引擎）
+    ensure_vision_section(path)  # 老配置自动补 [vision] 段（图片翻译）
 
     cp = configparser.ConfigParser()
     cp.optionxform = str  # 保留键名原始大小写
@@ -329,6 +450,24 @@ def load_config(path: str | None = None) -> Config:
     if theme not in ("light", "dark"):
         theme = "light"
 
+    # ---- 查词引擎 ----
+    # cloud：固定用 [lookup] 里的云端配置查词（有音标/词性）
+    # same ：跟随 [api]（把本地翻译模型当词典用，只能拿到一句译文）
+    lookup_engine = (_get(cp, "lookup", "engine", "same") or "same").lower()
+    if lookup_engine not in ("cloud", "same"):
+        lookup_engine = "same"
+    lookup_api_key = _get(cp, "lookup", "api_key", "")
+    lookup_base_url = _get(cp, "lookup", "base_url", "")
+    lookup_model = _get(cp, "lookup", "model", "")
+
+    # ---- 图片翻译（视觉模型）：凭据默认复用查词那套云端配置 ----
+    vision_model = (_get(cp, "vision", "model", "")
+                    or "deepseek-v4-flash-vision-exp")
+    vision_api_key = (_get(cp, "vision", "api_key", "")
+                      or lookup_api_key or api_key)
+    vision_base_url = (_get(cp, "vision", "base_url", "")
+                       or lookup_base_url or base_url)
+
     return Config(
         # [api]
         api_key=api_key,
@@ -343,6 +482,15 @@ def load_config(path: str | None = None) -> Config:
         glossary_sample=max(10, _get(cp, "translation", "glossary_sample", 120, int)),
         summary_window=max(1, _get(cp, "translation", "summary_window", 8, int)),
         temperature=_get(cp, "translation", "temperature", 0.3, float),
+        # [lookup] 查词走哪套引擎（默认云端：本地模型只有译文，没有词性）
+        lookup_engine=lookup_engine,
+        lookup_api_key=lookup_api_key or api_key,
+        lookup_base_url=(lookup_base_url or base_url).rstrip("/"),
+        lookup_model=lookup_model or model,
+        # [vision] 图片翻译：只换模型名，凭据复用 [lookup]（见上）
+        vision_model=vision_model,
+        vision_api_key=vision_api_key,
+        vision_base_url=vision_base_url.rstrip("/"),
         # [server]
         host=_get(cp, "server", "host", "127.0.0.1") or "127.0.0.1",
         port=_get(cp, "server", "port", 5000, int),

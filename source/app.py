@@ -92,6 +92,51 @@ def _wait_server(host: str, port: int, timeout: float = 15.0) -> bool:
     return False
 
 
+_LOCAL_LLM_STARTED = False
+
+
+def _start_local_llm(cfg) -> None:
+    """
+    配置里的 Base URL 指向本机时，开机自动拉起 llama.cpp 翻译服务。
+
+    为什么放在主程序里：用户在设置面板改完地址就期望能直接用，
+    忘了先起服务只会得到"网络超时或连接失败"，非常劝退。
+    只在本机地址时触发；云端（DeepSeek 等）完全不受影响。
+    """
+    global _LOCAL_LLM_STARTED
+    import urllib.parse
+    from local_llm import is_running, start
+
+    base = (cfg.base_url or "").strip()
+    if not base:
+        return
+    try:
+        u = urllib.parse.urlparse(base)
+    except ValueError:
+        return
+    host = u.hostname
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return
+    port = u.port or 8080
+
+    if is_running(port, host):
+        _LOCAL_LLM_STARTED = True
+        return
+
+    ok = start(_base_dir(), port, cfg.model or "")
+    _LOCAL_LLM_STARTED = True
+    if ok:
+        print(f"[本地模型] 已就绪：{base}", file=sys.stderr)
+    else:
+        print("[本地模型] 启动失败，详见 local-llm/server.log", file=sys.stderr)
+
+
+def _stop_local_llm() -> None:
+    if _LOCAL_LLM_STARTED:
+        from local_llm import stop
+        stop()
+
+
 def _ensure_static_in_base() -> None:
     """exe 模式下，补齐 exe 旁 static 目录里缺失的 css/js/图标。
 
@@ -262,6 +307,9 @@ def main() -> int:
         print(f"[配置错误] {exc}", file=sys.stderr)
         return 1
 
+    # 配置指向本机 → 自动把本地翻译服务拉起来（云端配置不受影响）
+    _start_local_llm(cfg)
+
     from server import create_app
 
     app = create_app(cfg)
@@ -271,33 +319,36 @@ def main() -> int:
     if getattr(sys, "frozen", False):
         _ensure_static_in_base()
 
-    # ---- 端口被占用：先确认真的是我们的服务在应答，再决定复用 ----
-    # 只探测端口会被"上一个实例正在退出"骗到（端口还没释放但已经没人应答），
-    # 那样新实例不启动服务、窗口直接打开，就会白屏一句"拒绝连接"。
-    already_running = _http_ready(cfg.host, cfg.port)
-
+    # ---- 每个窗口都用自己启动的后端，绝不复用别的实例的服务 ----
+    # 2026-12-21 踩过的坑（截图报「加载失败: Failed to fetch」的根因）：
+    #   以前这里一探测到 5000 端口有服务在应答（比如旧版本的窗口还没关），
+    #   就认为"已经有人在跑"，本实例不再启动后端，窗口直接指向旧实例。
+    #   可旧窗口一关，它的后端也跟着退出了，新窗口就只剩一个空壳，
+    #   点什么都 Failed to fetch。所以现在不管 5000 上有没有人，都自己起一个；
+    #   cfg.port 被占用就顺延到下一个空端口（最多试 19 个）。
     port = cfg.port
-    if not already_running and _port_open(cfg.host, cfg.port):
-        # 端口有人占着但不应答（多半是上一个实例没退干净）：
-        # 往后找一个空端口，别在这儿干等 15 秒然后失败退出。
+    if _port_open(cfg.host, cfg.port):
+        port = 0
         for cand in range(cfg.port + 1, cfg.port + 20):
             if not _port_open(cfg.host, cand):
                 port = cand
-                print(f"[提示] {cfg.port} 被占用且无响应，改用 {port}", file=sys.stderr)
                 break
+        if not port:
+            print("[启动失败] 本机没有可用的服务端口", file=sys.stderr)
+            return 1
+        print(f"[提示] {cfg.port} 已被其他实例/程序占用，本窗口改用 {port}", file=sys.stderr)
 
     url = f"http://{cfg.host}:{port}"
 
-    if not already_running:
-        t = threading.Thread(
-            target=lambda: app.run(host=cfg.host, port=port,
-                                   debug=False, threaded=True, use_reloader=False),
-            daemon=True,
-        )
-        t.start()
-        if not _wait_server(cfg.host, port):
-            print("[启动失败] 服务未能启动", file=sys.stderr)
-            return 1
+    t = threading.Thread(
+        target=lambda: app.run(host=cfg.host, port=port,
+                               debug=False, threaded=True, use_reloader=False),
+        daemon=True,
+    )
+    t.start()
+    if not _wait_server(cfg.host, port):
+        print("[启动失败] 服务未能启动", file=sys.stderr)
+        return 1
 
     # ---- 优先用原生窗口；没有 pywebview 就退回浏览器 ----
     try:
@@ -335,13 +386,17 @@ def main() -> int:
     )
     api.attach(window)
 
-    webview.start(
-        func=_after_start,
-        args=(window, api),
-        private_mode=False,          # 【关键】保留 localStorage（主题 / 字号 / 进度）
-        storage_path=webview_data,
-        icon=icon_path,
-    )
+    try:
+        webview.start(
+            func=_after_start,
+            args=(window, api),
+            private_mode=False,          # 【关键】保留 localStorage（主题 / 字号 / 进度）
+            storage_path=webview_data,
+            icon=icon_path,
+        )
+    finally:
+        # 关窗即收工：把自己拉起的本地翻译服务一起停掉，不留后台进程吃显存
+        _stop_local_llm()
     return 0
 
 

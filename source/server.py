@@ -19,6 +19,7 @@ server.py —— 服务层（Flask 路由）
       POST   /api/tts                         英语朗读：把一句英文合成 WAV 音频
     翻译
       POST   /api/translate                   点词/句即时翻译
+      POST   /api/translate-image             图片翻译（图表英文→中文小字，带坐标，带缓存）
       POST   /api/dictionary                  查词典（单词/短语的英汉释义，带缓存）
       GET    /api/dictionary/history          查词记录（词典面板里按书分组显示"查过哪些词"）
       DELETE /api/dictionary/history          清空查词记录
@@ -45,8 +46,10 @@ server.py —— 服务层（Flask 路由）
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -59,6 +62,7 @@ from config import (
     DEFAULT_CONFIG_PATH,
     save_api_settings,
     save_cloud_settings,
+    save_lookup_settings,
     save_theme,
 )
 from epub_processor import get_chapter_html, parse_epub
@@ -108,6 +112,15 @@ def _asset_version(app: Flask) -> str:
         except OSError:
             pass
     return str(stamp)
+
+
+def _gguf_label(filename: str) -> str:
+    """Hy-MT2-1.8B-Q8_0.gguf → "Hy-MT2-1.8B · Q8_0"，给设置面板显示用。"""
+    stem = filename[:-5] if filename.lower().endswith(".gguf") else filename
+    m = re.match(r"^(.*?)[-_](q\d+[a-z0-9_]*|f16|fp16|bf16|1\.25bit|2bit)$", stem, re.I)
+    if m:
+        return f"{m.group(1)} · {m.group(2)}"
+    return stem
 
 
 def create_app(cfg, static_folder: str | None = None,
@@ -436,6 +449,59 @@ def create_app(cfg, static_folder: str | None = None,
         except Exception as exc:
             return jsonify({"error": f"翻译失败：{exc}"}), 500
 
+    @app.post("/api/translate-image")
+    def translate_image():
+        """
+        图片翻译：传入 {"src": "/static/books/<hash>/assets/<文件名>"}，
+        返回 {"items": [{"en","zh","x","y","w","h"}...], "cached": bool}，
+        坐标为图片宽/高的百分比。结果按图片内容 hash 缓存，空结果也缓存。
+        只允许书库 assets 目录下的图片，防目录穿越。
+        """
+        body = request.get_json(silent=True) or {}
+        src = (body.get("src") or "").strip()
+        m = re.fullmatch(
+            r"/static/books/([0-9a-fA-F]+)/assets/([^/\\]+)", src)
+        if not m:
+            return jsonify({"error": "图片路径不合法。"}), 400
+        book_hash, filename = m.group(1), m.group(2)
+        ext = os.path.splitext(filename)[1].lower()
+        mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".png": "image/png", ".gif": "image/gif",
+                ".webp": "image/webp"}.get(ext)
+        if not mime:
+            return jsonify({"error": "不支持的图片格式。"}), 400
+        assets_dir = os.path.realpath(
+            os.path.join(cfg.books_dir, book_hash, "assets"))
+        path = os.path.realpath(os.path.join(assets_dir, filename))
+        if os.path.commonpath([assets_dir, path]) != assets_dir:
+            return jsonify({"error": "图片路径不合法。"}), 400
+        if not os.path.isfile(path):
+            return jsonify({"error": "图片不存在。"}), 404
+        if os.path.getsize(path) > 10 * 1024 * 1024:
+            return jsonify({"error": "图片太大，跳过翻译。"}), 400
+        with open(path, "rb") as fh:
+            data = fh.read()
+        # 缓存键带版本号：2026-12-21 晚把提示词从「逐行」改成「按文字块」，
+        # 旧缓存是拆散的行级碎片（如 "包括实物" + "社会转移"）且坐标不准，不能再喂给新版排版。
+        # 例外的「空结果」（纯照片、确实没有文字）与提示词无关，旧缓存继续沿用，省一次调用。
+        image_sha = hashlib.sha256(data).hexdigest()
+        image_key = "v2:" + image_sha
+        cached = store.get_image_translation(image_key)
+        if cached is None:
+            legacy = store.get_image_translation(image_sha)
+            if legacy == []:
+                cached = legacy
+        if cached is not None:
+            return jsonify({"items": cached, "cached": True})
+        try:
+            items = app.config["TRANSLATOR"].translate_image(data, mime)
+        except FatalAPIError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"error": f"图片翻译失败：{exc}"}), 500
+        store.set_image_translation(image_key, items)
+        return jsonify({"items": items, "cached": False})
+
     @app.post("/api/dictionary")
     def dictionary():
         """
@@ -599,6 +665,12 @@ def create_app(cfg, static_folder: str | None = None,
             "base_url": cfg.base_url,
             "model": cfg.model,
             "theme": cfg.default_theme,
+            # 查词引擎（与全文翻译解耦）
+            "lookup_engine": cfg.lookup_engine,
+            "lookup_api_key": cfg.lookup_api_key,
+            "lookup_base_url": cfg.lookup_base_url,
+            "lookup_model": cfg.lookup_model,
+            "lookup_effective": app.config["TRANSLATOR"].lookup_engine_name,
         })
 
     @app.post("/api/theme")
@@ -621,6 +693,9 @@ def create_app(cfg, static_folder: str | None = None,
         """
         保存大模型配置：写回 config.ini，并**立即生效**（重建 Translator，无需重启服务）。
         用户是零基础使用者，所以值要校验、错误信息都用中文。
+
+        同时支持保存「查词引擎」（[lookup] 段）：
+        全文翻译用本地模型时，查词仍走云端，才有音标 / 词性 / 例句。
         """
         body = request.get_json(silent=True) or {}
         api_key = (body.get("api_key") or "").strip()
@@ -634,26 +709,68 @@ def create_app(cfg, static_folder: str | None = None,
         if not model:
             return jsonify({"error": "请填写模型名。"}), 400
 
+        # ---- 查词引擎（可选：前端没传就保持原样）----
+        lookup_engine = None
+        lookup_key = lookup_url = lookup_model = None
+        if "lookup_engine" in body:
+            lookup_engine = (body.get("lookup_engine") or "same").strip().lower()
+            if lookup_engine not in ("cloud", "same"):
+                return jsonify({"error": "查词引擎只能是 cloud 或 same。"}), 400
+            lookup_key = (body.get("lookup_api_key") or "").strip()
+            lookup_url = (body.get("lookup_base_url") or "").strip().rstrip("/")
+            lookup_model = (body.get("lookup_model") or "").strip()
+            if lookup_engine == "cloud":
+                if not lookup_key:
+                    return jsonify({"error": "查词引擎选了「云端」，请填写查词用的 API Key。"}), 400
+                if not lookup_url.startswith(("http://", "https://")):
+                    return jsonify(
+                        {"error": "查词的 Base URL 要以 http:// 或 https:// 开头。"}), 400
+                if not lookup_model:
+                    return jsonify({"error": "查词引擎选了「云端」，请填写模型名。"}), 400
+
         try:
             with _CONFIG_LOCK:
                 save_api_settings(DEFAULT_CONFIG_PATH, api_key, base_url, model)
+                if lookup_engine is not None:
+                    save_lookup_settings(DEFAULT_CONFIG_PATH, lookup_engine,
+                                         lookup_key or "", lookup_url or "",
+                                         lookup_model or "")
         except OSError as exc:
             return jsonify({"error": f"写入 config.ini 失败：{exc}"}), 500
 
         # 立即生效：更新内存配置 + 换掉正在用的翻译器（后续翻译就用新 Key 了）
         cfg.api_key, cfg.base_url, cfg.model = api_key, base_url, model
+        if lookup_engine is not None:
+            cfg.lookup_engine = lookup_engine
+            cfg.lookup_api_key = lookup_key or api_key
+            cfg.lookup_base_url = (lookup_url or base_url).rstrip("/")
+            cfg.lookup_model = lookup_model or model
         app.config["TRANSLATOR"] = Translator(cfg, store)
-        return jsonify({"ok": True})
+        return jsonify({
+            "ok": True,
+            "lookup_effective": app.config["TRANSLATOR"].lookup_engine_name,
+        })
 
     @app.post("/api/settings/test")
     def test_settings():
-        """用表单里的配置发一次最小请求，验证 Key / 地址 / 模型是否可用（不保存）。"""
+        """用表单里的配置发一次最小请求，验证 Key / 地址 / 模型是否可用（不保存）。
+
+        body.target == "lookup" 时测的是「查词引擎」那套配置。
+        """
         body = request.get_json(silent=True) or {}
-        api_key = (body.get("api_key") or "").strip()
-        base_url = (body.get("base_url") or "").strip().rstrip("/")
-        model = (body.get("model") or "").strip()
-        if not (api_key and base_url and model):
-            return jsonify({"error": "请先填完整 API Key / Base URL / 模型名。"}), 400
+        target = (body.get("target") or "").strip().lower()
+        if target == "lookup":
+            api_key = (body.get("lookup_api_key") or "").strip()
+            base_url = (body.get("lookup_base_url") or "").strip().rstrip("/")
+            model = (body.get("lookup_model") or "").strip()
+            if not (api_key and base_url and model):
+                return jsonify({"error": "请先填完整查词的 API Key / Base URL / 模型名。"}), 400
+        else:
+            api_key = (body.get("api_key") or "").strip()
+            base_url = (body.get("base_url") or "").strip().rstrip("/")
+            model = (body.get("model") or "").strip()
+            if not (api_key and base_url and model):
+                return jsonify({"error": "请先填完整 API Key / Base URL / 模型名。"}), 400
         try:
             return jsonify({"ok": True, "message": test_connection(api_key, base_url, model)})
         except FatalAPIError as exc:
@@ -722,6 +839,79 @@ def create_app(cfg, static_folder: str | None = None,
             percent = float(prev.get("percent") or 0)
         store.set_progress(book_hash, chapter_index, seg_index, percent)
         return jsonify({"ok": True})
+
+    # ------------------------------------------------------------------
+    # 本地翻译模型：给设置面板列出"装了哪些模型 / 服务在不在跑"
+    # ------------------------------------------------------------------
+    @app.get("/api/local-llm")
+    def local_llm_info():
+        cfg_local = app.config["CFG"]
+        # db_path 是 <软件目录>/state/reader.db，往上两层就是软件目录
+        base = os.path.dirname(os.path.dirname(os.path.abspath(cfg_local.db_path)))
+        root = os.path.join(base, "local-llm")
+        models_dir = os.path.join(root, "models")
+        models = []
+        try:
+            for name in sorted(os.listdir(models_dir)):
+                if not name.lower().endswith(".gguf"):
+                    continue
+                size = os.path.getsize(os.path.join(models_dir, name))
+                models.append({
+                    "file": name,
+                    "label": _gguf_label(name),
+                    "size_mb": round(size / 1048576),
+                })
+        except OSError:
+            pass
+
+        import socket as _socket
+        def _port_open(host, port):
+            with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as sk:
+                sk.settimeout(0.4)
+                return sk.connect_ex((host, port)) == 0
+
+        base_url = (cfg_local.base_url or "")
+        is_local = "127.0.0.1" in base_url or "localhost" in base_url
+        port = 8080
+        try:
+            from urllib.parse import urlparse
+            u = urlparse(base_url)
+            if u.port:
+                port = u.port
+        except Exception:
+            pass
+
+        return jsonify({
+            "installed": bool(models),
+            "models": models,
+            "running": _port_open("127.0.0.1", port),
+            "port": port,
+            "base_url": f"http://127.0.0.1:{port}/v1",
+            "current_local": is_local,
+            "current_model": cfg_local.model,
+        })
+
+    @app.post("/api/local-llm/start")
+    def local_llm_start():
+        """设置面板里手动点「启动本地服务」：立刻拉起并等它就绪。"""
+        import local_llm as _llm
+
+        cfg_local = app.config["CFG"]
+        base = os.path.dirname(os.path.dirname(os.path.abspath(cfg_local.db_path)))
+        port = 8080
+        try:
+            from urllib.parse import urlparse
+            u = urlparse(cfg_local.base_url or "")
+            if u.port:
+                port = u.port
+        except Exception:
+            pass
+        if not _llm.llama_exe(base) or not _llm.first_model(base):
+            return jsonify({"error": "没找到 llama-server.exe 或模型文件（local-llm 目录不完整）。"}), 400
+        ok = _llm.start(base, port, cfg_local.model or "", wait=60)
+        if not ok:
+            return jsonify({"error": "本地服务没能启动，详见 local-llm/server.log"}), 500
+        return jsonify({"ok": True, "port": port})
 
     @app.get("/api/progress")
     def list_progress():

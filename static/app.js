@@ -200,6 +200,9 @@ window.addEventListener("resize", () => {
 function showView(name) {
   shelfView.classList.toggle("active", name === "shelf");
   readerView.classList.toggle("active", name === "reader");
+  // 离开阅读器时把右侧滚动滑块一并收起（它只属于阅读界面）
+  const rail = document.getElementById("scroll-rail");
+  if (rail && name !== "reader") rail.classList.remove("show");
   if (name === "shelf") {
     stopTts(); // 回书架就别念了（朗读控制条也一并收起）
     hideBackPanel(); // 「返回词典 / 返回划线」也收掉
@@ -1205,6 +1208,8 @@ async function appendChapter(index) {
   state.loadedTo = index;
   // 对照模式下，新加载的章节若没译文则按需补翻
   if (state.langMode === "dual") ensureChapterTranslated(index);
+  // 对照/中文模式下，本章图片里的英文也一起翻译（中文小字叠在英文下方）
+  if (state.langMode !== "en") processChapterImages(chapterSection(index));
   return true;
 }
 
@@ -1219,6 +1224,7 @@ async function prependChapter(index) {
   readerContent.scrollTop = topBefore + (readerContent.scrollHeight - heightBefore);
   // 对照模式下，新加载的章节若没译文则按需补翻
   if (state.langMode === "dual") ensureChapterTranslated(index);
+  if (state.langMode !== "en") processChapterImages(chapterSection(index));
   return true;
 }
 
@@ -1236,6 +1242,7 @@ async function resetToChapter(index) {
   autoLoadAdjacent(); // 万一一章填不满屏幕，继续补下一章
   // 对照模式下，先把当前这一章按需翻好
   if (state.langMode === "dual") ensureChapterTranslated(index);
+  if (state.langMode !== "en") processChapterImages(sec);
 }
 
 /** 单章阅读：点章末「上一章 / 下一章」再跳（带防连点，避免快速点击加载两章）。 */
@@ -1312,6 +1319,7 @@ function onReaderScroll() {
   autoLoadAdjacent();
   hideSelToolbar(); // 滚动时收起浮出的操作栏，免得它停在原地
   hideNoteBubble(); // 注释气泡也随滚动收起（角标已经不在原位了）
+  updateScrollThumb(); // 右侧滑块跟着走
   // 说明：顶部栏不再因滚动而强制显示 —— 它只在鼠标移到窗口最顶部时才滑出（更沉浸）
 }
 readerContent.addEventListener("scroll", onReaderScroll);
@@ -1487,6 +1495,144 @@ document.addEventListener("mousemove", (e) => {
   if (document.querySelector(".modal:not([hidden]):not(.panel-float)")) return;
   setChromeVisible(false);
 });
+
+/* ---- 右侧滚动滑块：平时藏起来，鼠标贴到右边缘才浮出，拖动可快速翻动 ----
+   为什么要自己做：正文区为了画面干净把原生滚动条藏掉了（style.css 里
+   scrollbar-width:none / ::-webkit-scrollbar width:0），长书里想快速挪位置
+   只能一直滚滚轮。这个滑块补上"拖一下就到"的能力，但同时保持沉浸：
+     * 平时 opacity:0 且 pointer-events:none，完全不影响阅读和点击；
+     * 鼠标进入窗口右侧 RAIL_EDGE 像素内才淡入；
+     * 拖完 / 鼠标离开后 RAIL_HIDE_DELAY 毫秒自动收起。
+
+   ⚠️ 元素由 JS 自己创建（模板里也有，谁先来用谁）：exe 版的 index.html 是打包进
+   exe 的，改 source/templates 不重新打包不会生效；这样避免「模板没更新 → 元素为
+   null → 整个 app.js 报错停摆」的连锁问题。 */
+const RAIL_EDGE = 52;          // 鼠标进入右边缘多少像素内就浮出
+const RAIL_HIDE_DELAY = 900;   // 离开后多久收起
+const RAIL_MIN_THUMB = 36;     // 滑块最小高度（太短不好抓）
+
+/** 拿到（没有就创建）右侧滚动滑块，保证返回的一定是可用元素。 */
+function ensureScrollRail() {
+  let rail = document.getElementById("scroll-rail");
+  if (!rail) {
+    rail = document.createElement("div");
+    rail.id = "scroll-rail";
+    rail.className = "scroll-rail";
+    rail.setAttribute("aria-hidden", "true");
+    const thumb = document.createElement("div");
+    thumb.id = "scroll-thumb";
+    thumb.className = "scroll-thumb";
+    rail.appendChild(thumb);
+    (document.getElementById("reader-view") || document.body).appendChild(rail);
+  }
+  return rail;
+}
+
+const scrollRail = ensureScrollRail();
+const scrollThumb = scrollRail.querySelector(".scroll-thumb") || scrollRail;
+
+let railHideTimer = null;
+let railDrag = null;           // 拖动中的状态
+
+/** 按当前滚动位置，算出滑块的高度和位置。 */
+function updateScrollThumb() {
+  if (!scrollRail || !scrollThumb) return;
+  const max = readerContent.scrollHeight - readerContent.clientHeight;
+  const railH = scrollRail.clientHeight;
+  if (!state.book || max <= 8 || railH <= 0) {
+    scrollThumb.style.height = "0px";
+    scrollRail.classList.remove("show");
+    return;
+  }
+  // 滑块高度 = 可视区占全文的比例（最短给 RAIL_MIN_THUMB，方便抓）
+  const ratio = readerContent.clientHeight / readerContent.scrollHeight;
+  const thumbH = Math.min(railH, Math.max(RAIL_MIN_THUMB, Math.round(railH * ratio)));
+  const travel = Math.max(1, railH - thumbH);
+  const top = (readerContent.scrollTop / max) * travel;
+  scrollThumb.style.height = `${thumbH}px`;
+  scrollThumb.style.top = `${Math.max(0, Math.min(top, travel))}px`;
+}
+
+/** 浮出滑块（鼠标到了右边缘 / 正在拖动）。 */
+function showScrollRail() {
+  if (IS_ANDROID || !state.book) return;
+  clearTimeout(railHideTimer);
+  updateScrollThumb();
+  if (parseFloat(scrollThumb.style.height) > 0) scrollRail.classList.add("show");
+}
+
+/** 延时收起（拖动中不收起）。 */
+function hideScrollRailSoon() {
+  clearTimeout(railHideTimer);
+  if (railDrag) return;
+  railHideTimer = setTimeout(() => {
+    if (!railDrag) scrollRail.classList.remove("show");
+  }, RAIL_HIDE_DELAY);
+}
+
+// 鼠标靠近窗口右边缘 → 浮出；离开 → 收起
+document.addEventListener("mousemove", (e) => {
+  if (IS_ANDROID) return;
+  if (!readerView.classList.contains("active")) {
+    scrollRail.classList.remove("show");
+    return;
+  }
+  if (e.clientX >= window.innerWidth - RAIL_EDGE || scrollRail.matches(":hover")) {
+    showScrollRail();
+  } else {
+    hideScrollRailSoon();
+  }
+});
+
+// 按下：点在滑块上 = 开始拖；点在轨道空白处 = 先把滑块挪过去（等于跳转）
+scrollRail.addEventListener("mousedown", (e) => {
+  if (e.button !== 0 || !state.book) return;
+  e.preventDefault();
+  e.stopPropagation();
+
+  const railRect = scrollRail.getBoundingClientRect();
+  const thumbRect = scrollThumb.getBoundingClientRect();
+  const onThumb = e.clientY >= thumbRect.top && e.clientY <= thumbRect.bottom;
+  const max = readerContent.scrollHeight - readerContent.clientHeight;
+  const thumbH = scrollThumb.offsetHeight;
+
+  if (!onThumb) {
+    const travel = Math.max(1, railRect.height - thumbH);
+    const y = e.clientY - railRect.top - thumbH / 2;
+    readerContent.scrollTop = (Math.max(0, Math.min(travel, y)) / travel) * max;
+    updateScrollThumb();
+  }
+
+  railDrag = {
+    startY: e.clientY,
+    startTop: readerContent.scrollTop,
+    railH: railRect.height,
+    thumbH: scrollThumb.offsetHeight,
+    max,
+  };
+  scrollRail.classList.add("dragging");
+  document.body.style.userSelect = "none"; // 拖动时别顺手选中正文
+});
+
+// 拖动：按移动比例换算 scrollTop（整本内容都能一次拖到）
+document.addEventListener("mousemove", (e) => {
+  if (!railDrag) return;
+  const travel = Math.max(1, railDrag.railH - railDrag.thumbH);
+  const dy = e.clientY - railDrag.startY;
+  readerContent.scrollTop = railDrag.startTop + (dy / travel) * railDrag.max;
+  updateScrollThumb();
+});
+
+document.addEventListener("mouseup", () => {
+  if (!railDrag) return;
+  railDrag = null;
+  scrollRail.classList.remove("dragging");
+  document.body.style.userSelect = "";
+  hideScrollRailSoon();
+});
+
+// 窗口尺寸变化后滑块高度也要跟着重算
+window.addEventListener("resize", () => updateScrollThumb());
 
 /** 展开 / 收起「更多」下拉菜单；展开时把它对齐到「⋯」按钮正下方。 */
 function setMoreMenu(open) {
@@ -2044,44 +2190,156 @@ function chapterIndexOf(span) {
  *   中文模式 → 整段换成译文；
  *   原文模式 → 显示英文，并把“划线区间”精确包进 <mark>（只标选中的那几个字）。
  */
+/**
+ * 试卷填空题的「空位」识别（选词填空）。
+ *
+ * 那些真题 EPUB 里，填空处只是一个裸数字（"…the proposals 26 caps on…"），
+ * 真卷子上应该是一条横线。这里把 26–35 这种两位题号当成空位，渲染时画下划线。
+ *
+ * 只对 transform 打过 .exam-cloze 的段落生效（tools/fix_exam_layout.py 标记），
+ * 普通书籍没有这个 class，行为完全不变。
+ */
+const EXAM_BLANK_MIN = 26;
+const EXAM_BLANK_MAX = 35;
+
+function examBlankRanges(span, text) {
+  if (!span.closest(".exam-cloze")) return [];
+  const out = [];
+  const re = /\d+/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m[0].length !== 2) continue;           // 只要两位数的题号
+    const n = parseInt(m[0], 10);
+    if (n < EXAM_BLANK_MIN || n > EXAM_BLANK_MAX) continue;
+    // 前后紧挨着数字 / 小数点 / 百分号的，是正文里的数据（$100、9%、2020），不是空位
+    const before = text.charAt(m.index - 1) || " ";
+    const after = text.charAt(m.index + m[0].length) || " ";
+    if (/[\d.]/.test(before) || /[\d.%]/.test(after)) continue;
+    out.push([m.index, m.index + m[0].length]);
+  }
+  return out;
+}
+
+/**
+ * 把一段文字按「划线 / 填空」装饰渲染成 HTML。
+ * 填空与划线重叠时让填空优先（划线只是底色，填空必须有横线）。
+ */
+function buildSegHtml(text, markRanges, blankRanges) {
+  const decos = [];
+  blankRanges.forEach(([s, e]) => decos.push({ s, e, tag: "span", cls: "exam-blank" }));
+  markRanges.forEach(([s, e]) => {
+    if (blankRanges.some(([bs, be]) => s < be && bs < e)) return; // 和填空重叠 → 让位
+    decos.push({ s, e, tag: "mark", cls: "hl" });
+  });
+  decos.sort((a, b) => a.s - b.s);
+
+  let html = "";
+  let cursor = 0;
+  for (const d of decos) {
+    if (d.s < cursor) continue;               // 已被前一个装饰覆盖，跳过
+    html += escapeHtml(text.slice(cursor, d.s));
+    html += `<${d.tag} class="${d.cls}">${escapeHtml(text.slice(d.s, d.e))}</${d.tag}>`;
+    cursor = d.e;
+  }
+  html += escapeHtml(text.slice(cursor));
+  return html;
+}
+
+/**
+ * 试卷词库行（.exam-bank-row）专用：把 "A) anywhere\tI) exemption" 切成两格。
+ *
+ * 为什么要切：词库是一行两个词、用制表符隔开。如果整行当普通文字排，
+ * 中文译文就只是"一个空格"，永远对不到英文那两列上（用户反馈过）。
+ * 切成两格后用同一套两列网格渲染英文和中文，上下自然对齐。
+ *
+ * ⚠️ 只在**渲染时**切，`span.seg` 和 data-i 都不动 —— 译文 / 划线锚点不受影响。
+ */
+function splitBankCells(text) {
+  const i = text.indexOf("\t");
+  if (i <= 0) return null;
+  let secondStart = i + 1;
+  while (secondStart < text.length && /\s/.test(text.charAt(secondStart))) secondStart++;
+  const left = text.slice(0, i).replace(/\s+$/, "");
+  const right = text.slice(secondStart).replace(/\s+$/, "");
+  if (!left || !right) return null;
+  return { cut: i, secondStart, left, right };
+}
+
+/** 只渲染 text[start,end) 这一段，并把完全落在里面的划线套上。 */
+function htmlWithMarks(text, start, end, markRanges) {
+  const slice = text.slice(start, end);
+  const decos = (markRanges || [])
+    .filter(([s, e]) => s >= start && e <= end)
+    .map(([s, e]) => ({ s: s - start, e: e - start }))
+    .sort((a, b) => a.s - b.s);
+  if (!decos.length) return escapeHtml(slice);
+  let html = "";
+  let cursor = 0;
+  for (const d of decos) {
+    if (d.s < cursor) continue;
+    html += escapeHtml(slice.slice(cursor, d.s));
+    html += `<mark class="hl">${escapeHtml(slice.slice(d.s, d.e))}</mark>`;
+    cursor = d.e;
+  }
+  return html + escapeHtml(slice.slice(cursor));
+}
+
+/** 词库行：渲染成两格（英文原文和中文译文共用这套结构，才能上下对齐）。 */
+function bankCellsHtml(text, cells, markRanges) {
+  const first = htmlWithMarks(text, 0, cells.cut, markRanges);
+  const second = htmlWithMarks(text, cells.secondStart, text.length, markRanges);
+  return `<span class="bk-cell">${first}</span><span class="bk-cell">${second}</span>`;
+}
+
 function renderSegText(span) {
   const i = span.dataset.i;
   const ci = chapterIndexOf(span);
   const orig = span.dataset.orig !== undefined ? span.dataset.orig : span.textContent;
   const zh = (state.chapterTranslations[ci] || {})[i];
 
-  if (state.langMode === "zh" && zh) {
-    span.textContent = zh;
-    span.classList.add("is-translated");
+  const useZh = state.langMode === "zh" && !!zh;
+  const text = useZh ? zh : orig;             // 该显示哪段文字（中文模式下是译文）
+  span.classList.toggle("is-translated", useZh);
+
+  // 划线只在显示原文时画（中文模式下中文没有对应的字符位置）
+  let markRanges = [];
+  if (!useZh) {
+    const all = state.chapterHighlights[ci];
+    const ranges = (Array.isArray(all) ? all : []).filter(
+      (h) => String(h.seg_index) === String(i)
+    );
+    if (ranges.length) {
+      // 旧数据没有 start/end 时，退回“整段划线”
+      const pairs = ranges.map((h) =>
+        (h.start === null || h.start === undefined || h.end === null || h.end === undefined)
+          ? [0, orig.length]
+          : [h.start, h.end]
+      );
+      markRanges = mergeRanges(pairs, orig.length);
+    }
+  }
+
+  // 词库行（一行两个词）：切成两格渲染，和下面那行中文译文对齐。
+  // 只有一个词的行（如 "H) entails"）切不出两格，就按普通文字排 ——
+  // 否则 grid 会把 <mark> 之类的行内元素也当成第二列，高亮块会被拉成一整条。
+  if (span.closest(".exam-bank-row")) {
+    const cells = splitBankCells(text);
+    if (cells) {
+      span.classList.add("bank-split");
+      span.innerHTML = bankCellsHtml(text, cells, markRanges);
+      return;
+    }
+    span.classList.remove("bank-split");
+  }
+
+  // 填空题的横线（只在试卷正文段落里有）
+  const blankRanges = examBlankRanges(span, text);
+
+  if (!markRanges.length && !blankRanges.length) {
+    span.textContent = text;
     return;
   }
-  span.classList.remove("is-translated");
-
-  const all = state.chapterHighlights[ci];
-  const ranges = (Array.isArray(all) ? all : []).filter(
-    (h) => String(h.seg_index) === String(i)
-  );
-  if (!ranges.length) {
-    span.textContent = orig;
-    return;
-  }
-
-  // 旧数据没有 start/end 时，退回“整段划线”
-  const pairs = ranges.map((h) =>
-    (h.start === null || h.start === undefined || h.end === null || h.end === undefined)
-      ? [0, orig.length]
-      : [h.start, h.end]
-  );
-
-  let html = "";
-  let cursor = 0;
-  for (const [s, e] of mergeRanges(pairs, orig.length)) {
-    html += escapeHtml(orig.slice(cursor, s));
-    html += `<mark class="hl">${escapeHtml(orig.slice(s, e))}</mark>`;
-    cursor = e;
-  }
-  html += escapeHtml(orig.slice(cursor));
-  span.innerHTML = html;
+  span.innerHTML = buildSegHtml(text, markRanges, blankRanges);
 }
 
 /** 取某个 span 所属的“可翻译块”（对照模式按这个块插入整段中文）。 */
@@ -2119,7 +2377,17 @@ function renderDualBlocks(sec) {
 
     const div = document.createElement("div");
     div.className = "seg-zh";
-    div.textContent = zh; // 用 textContent 赋值，避免任何注入风险
+    // 词库行：译文也切成两格，和上面英文的两列严格对齐（否则中文会挤成一句，
+    // 上下完全对不上 —— 用户反馈过「翻译都不在一个水平线上」）
+    const bankCells = blk.classList.contains("exam-bank-row") ? splitBankCells(zh) : null;
+    if (bankCells) {
+      div.classList.add("seg-zh-bank");
+      div.innerHTML =
+        `<span class="bk-cell">${escapeHtml(bankCells.left)}</span>` +
+        `<span class="bk-cell">${escapeHtml(bankCells.right)}</span>`;
+    } else {
+      div.textContent = zh; // 用 textContent 赋值，避免任何注入风险
+    }
     blk.insertAdjacentElement("afterend", div);
   });
 }
@@ -2200,6 +2468,9 @@ function setLangMode(mode) {
   if (mode === "dual") {
     ensureLoadedChaptersTranslated(); // 对照模式：把在读章节里还没翻的补上
   }
+  // 图片双语：对照/中文模式显示中文小字并翻译本章图片；原文模式只隐藏叠加层
+  updateImageZhVisibility();
+  if (mode !== "en") processChapterImages(readerContent);
 }
 
 /** 顶部「原文 / 对照 / 中文」三段控件的点击事件。 */
@@ -2207,6 +2478,359 @@ langSwitch.addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-mode]");
   if (btn) setLangMode(btn.dataset.mode);
 });
+
+/* ---- 图片双语翻译：图表英文下方叠一行加粗中文小字 ----
+   没有专门按钮：点「对照」或「中文」时，本章图片自动一起翻译；
+   切回「原文」只隐藏中文小字层。原图不动，英文保持原样，
+   中文小字按后端返回的百分比坐标绝对定位在每行英文正下方。
+   结果后端按图片内容缓存，前端再按 src 记忆，重复切模式不重复请求。 */
+const imgZhCache = new Map();   // src -> Promise<items>
+let imgZhRunning = 0;           // 正在请求的图片数（限并发，省限流）
+const imgZhQueue = [];
+
+function updateImageZhVisibility() {
+  readerContent.classList.toggle(
+    "img-zh-on", state.langMode !== "en" && !state.isZh);
+}
+
+function imgZhFetch(src) {
+  if (!imgZhCache.has(src)) {
+    imgZhCache.set(src, new Promise((resolve, reject) => {
+      const run = async () => {
+        imgZhRunning++;
+        try {
+          const data = await api("POST", "/api/translate-image", { src });
+          resolve(data.items || []);
+        } catch (err) {
+          imgZhCache.delete(src); // 失败不记忆：修好配置后切一下模式可重试
+          reject(err);
+        } finally {
+          imgZhRunning--;
+          const next = imgZhQueue.shift();
+          if (next) next();
+        }
+      };
+      if (imgZhRunning < 2) run(); else imgZhQueue.push(run);
+    }));
+  }
+  return imgZhCache.get(src);
+}
+
+/** 处理一个容器（整页或某一章）里的图片：只翻书库 assets 里的大图。 */
+function processChapterImages(root) {
+  if (!root || state.isZh || state.langMode === "en" || !state.book) return;
+  updateImageZhVisibility();
+  root.querySelectorAll("section.chapter img, .inner img").forEach((img) => {
+    const src = img.getAttribute("src") || "";
+    if (!/^\/static\/books\/[0-9a-fA-F]+\/assets\//.test(src)) return;
+    if (img.dataset.imgZh) return; // 已处理/处理中/失败过，本页不再重复
+    const start = () => {
+      if (img.dataset.imgZh) return;
+      // 小图标/装饰图跳过：自然宽太小的不可能有可读的图表文字
+      if (img.naturalWidth && img.naturalWidth < 200) {
+        img.dataset.imgZh = "skip";
+        return;
+      }
+      img.dataset.imgZh = "pending";
+      imgZhFetch(src).then((items) => {
+        img.dataset.imgZh = "done";
+        if (items.length) renderImageZh(img, items);
+      }).catch((err) => {
+        img.dataset.imgZh = "failed";
+        console.warn("图片翻译失败，已跳过：", src, err.message);
+      });
+    };
+    if (img.complete && img.naturalWidth) start();
+    else img.addEventListener("load", start, { once: true });
+  });
+}
+
+/** 给图片包一层相对定位容器，把中文小字按「原图实测的文字行」摆到英文正下方。
+ *
+ * 2026-12-21 晚重写（旧版只信视觉模型给的百分比，中文又按英文框高的 65% 放大，
+ * 结果：模型框偏一点、或英文是两行词组时，大字直接把英文盖住，看着一团乱）。
+ * 现在分三步：
+ *   ① 把图缩到 ≤1000px 画到 canvas，按「低饱和的深色像素 = 英文墨水」找出真实文字行；
+ *      彩色曲线（红/橙）、灰色网格线不算字，所以框能吸附到真文字上（模型 y 偏 20px 也能拉回）。
+ *   ② 中文小字的字号按该行英文的实测高度 ×0.55 起步（约为英文的一半，像样图那样小），
+ *      再看下面到下一行英文还有多少空间，放不下就自动缩一点，保证不越过下一行。
+ *   ③ 小字底色取它覆盖区域里出现最多的颜色（纸面底色）而不是平均值 ——
+ *      平涂背景上就等于背景本身，看不见「贴片」；花背景才退回半透明底。
+ *   折成两行的词组（如 Including social / transfers in kind）由后端合并成一块返回，
+ *   这里只在整块最后一行下面放一条完整中文，不会出现「半句中文压住下一行英文」。
+ */
+function readImageForLayout(img) {
+  const W = img.naturalWidth | 0, H = img.naturalHeight | 0;
+  if (!W || !H) return null;
+  const MAX = 1000;
+  const sc = Math.min(1, MAX / Math.max(W, H));
+  const cw = Math.max(1, Math.round(W * sc));
+  const ch = Math.max(1, Math.round(H * sc));
+  const canvas = document.createElement("canvas");
+  canvas.width = cw; canvas.height = ch;
+  let ctx = null, pixels = null;
+  try {
+    ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0, cw, ch);
+    pixels = ctx.getImageData(0, 0, cw, ch).data;
+  } catch (err) {
+    return null; // 跨域等画布读不了：退回模型给的框，只是没法吸附/取色
+  }
+  // 整体偏亮 = 浅底深字（Economist 这类纸面图表）；偏暗 = 深底浅字
+  let sum = 0, n = 0;
+  for (let i = 0; i < pixels.length; i += 4 * 53) {
+    sum += 0.299 * pixels[i] + 0.587 * pixels[i + 1] + 0.114 * pixels[i + 2];
+    n++;
+  }
+  const darkChart = n ? sum / n < 110 : false;
+  // 墨迹掩码：去掉高饱和的彩色（红橙曲线/柱/图例色块）和浅灰网格线，只留文字笔画
+  const mask = new Uint8Array(cw * ch);
+  for (let p = 0, i = 0; p < mask.length; p++, i += 4) {
+    const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    if (mx - mn > 48) continue;
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (darkChart ? lum > 165 : lum < 125) mask[p] = 1;
+  }
+  return { W, H, cw, ch, data: pixels, mask, darkChart, sc };
+}
+
+/** 在模型预测框附近找「真正的英文文字行」，把框吸附到实测位置。 */
+function refineImageZhBox(pix, it, W, H) {
+  const pTop = it.y / 100 * H, pH = Math.max(4, it.h / 100 * H);
+  const pBottom = pTop + pH;
+  const fallback = {
+    top: pTop, bottom: pBottom, left: it.x / 100 * W,
+    lineUnit: pH, predTop: pTop, predBottom: pBottom,
+  };
+  if (!pix) return fallback;
+  const { cw, ch, mask, sc } = pix;
+  // 扫描窗口：模型框左右各放宽 1.2% 图宽；上下各放宽 0.75 个框高
+  const xL = Math.max(0, Math.floor((it.x / 100 * W - 0.012 * W) * sc));
+  const xR = Math.min(cw, Math.ceil(((it.x + it.w) / 100 * W + 0.012 * W) * sc));
+  const yA = Math.max(0, Math.floor((pTop - 0.75 * pH - 0.012 * H) * sc));
+  const yB = Math.min(ch, Math.ceil((pBottom + 0.75 * pH + 0.012 * H) * sc));
+  if (xR - xL < 4 || yB - yA < 4) return fallback;
+
+  const counts = new Int32Array(yB - yA);
+  for (let y = yA; y < yB; y++) {
+    const off = y * cw;
+    let c = 0;
+    for (let x = xL; x < xR; x++) c += mask[off + x];
+    counts[y - yA] = c;
+  }
+  // 一行至少得有这么多个墨点才算「有字」，否则只是零星噪点
+  const need = Math.max(2, Math.round((xR - xL) * 0.012));
+  const runs = [];
+  let start = -1;
+  for (let y = yA; y <= yB; y++) {
+    const on = y < yB && counts[y - yA] >= need;
+    if (on) {
+      if (start < 0) start = y;
+    } else if (start >= 0) {
+      runs.push([start, y - 1]);
+      start = -1;
+    }
+  }
+  // 同一行里 i 的点、下伸部之类可能断 1~2 行，连起来；行与行之间至少隔 8px 不会误连
+  const lines = [];
+  for (const run of runs) {
+    const last = lines[lines.length - 1];
+    if (last && run[0] - last[1] - 1 <= 2) last[1] = run[1];
+    else lines.push([run[0], run[1]]);
+  }
+  const bands = [];
+  for (const [a, b] of lines) {
+    if (b - a + 1 < 4) continue; // 细横线（坐标轴）不是字
+    let left = cw, right = -1;
+    for (let y = a; y <= b; y++) {
+      const off = y * cw;
+      for (let x = xL; x < xR; x++) {
+        if (mask[off + x]) { if (x < left) left = x; if (x > right) right = x; }
+      }
+    }
+    if (right - left < 3) continue;
+    bands.push({
+      top: a / sc, bottom: (b + 1) / sc,
+      left: left / sc, right: (right + 1) / sc, h: (b - a + 1) / sc,
+    });
+  }
+  if (!bands.length) return fallback;
+  // 以离预测中心最近的那一行为种子；只有上下紧贴着（行距 ≤ 0.62 倍行高）的才算同一词组的折行。
+  // 不能再按「预测框范围内的所有行」全收：模型的 y+h 偶尔多算 2% 图高，会把下一行脚注也吞进来。
+  const pCenter = (pTop + pBottom) / 2;
+  let seedIdx = 0, bestD = Infinity;
+  bands.forEach((b, i) => {
+    const d = Math.abs((b.top + b.bottom) / 2 - pCenter);
+    if (d < bestD) { bestD = d; seedIdx = i; }
+  });
+  if (bestD > Math.max(pH * 1.7, 20)) return fallback; // 附近根本没找到字 → 别硬贴
+  const sel = [bands[seedIdx]];
+  let up = seedIdx - 1;
+  while (up >= 0) {
+    const prev = bands[up];
+    const gap = sel[0].top - prev.bottom;
+    const ref = Math.min(sel[0].h, prev.h);
+    if (gap >= 0 && gap <= Math.max(4, 0.62 * ref)) { sel.unshift(prev); up--; } else break;
+  }
+  let dn = seedIdx + 1;
+  while (dn < bands.length) {
+    const next = bands[dn];
+    const gap = next.top - sel[sel.length - 1].bottom;
+    const ref = Math.min(next.h, sel[sel.length - 1].h);
+    if (gap >= 0 && gap <= Math.max(4, 0.62 * ref)) { sel.push(next); dn++; } else break;
+  }
+  sel.sort((a, b) => a.top - b.top);
+
+  // 行高单位：单行 = max(实测笔画高, 预测框高×0.86)；
+  // 多行块（词组被折成两行）= 各行实测高的中位数 ×1.06（不拿整块 60px 去乘，否则中文过大）
+  let lineUnit;
+  if (sel.length === 1) {
+    lineUnit = Math.max(sel[0].h, pH * 0.86);
+  } else {
+    const hs = sel.map((b) => b.h).sort((a, b) => a - b);
+    lineUnit = hs[Math.floor(hs.length / 2)] * 1.06;
+  }
+  return {
+    top: sel[0].top,
+    bottom: sel[sel.length - 1].bottom,
+    left: Math.min(...sel.map((b) => b.left)),
+    right: Math.max(...sel.map((b) => b.right)),
+    lineUnit,
+    predTop: pTop, predBottom: pBottom,
+  };
+}
+
+/** 给一个中文小字标签取底色：覆盖区域里出现最多的颜色 = 原图纸面底色。 */
+function paintImageZhLabel(wrap, img, label, pix) {
+  if (!pix || !img.clientWidth || !img.clientHeight) return;
+  const ir = img.getBoundingClientRect();
+  const lr = label.getBoundingClientRect();
+  if (!ir.width || !ir.height || !lr.width) return;
+  const natW = pix.W, natH = pix.H;
+  // 标签覆盖的矩形 → 原图坐标 → canvas 坐标（多取 1px 余量）
+  const nx0 = (lr.left - ir.left) / ir.width * natW;
+  const ny0 = (lr.top - ir.top) / ir.height * natH;
+  const nx1 = (lr.right - ir.left) / ir.width * natW;
+  const ny1 = (lr.bottom - ir.top) / ir.height * natH;
+  const x0 = Math.max(0, Math.floor(nx0 * pix.sc));
+  const x1 = Math.min(pix.cw, Math.ceil(nx1 * pix.sc));
+  const y0 = Math.max(0, Math.floor(ny0 * pix.sc));
+  const y1 = Math.min(pix.ch, Math.ceil(ny1 * pix.sc));
+  if (x1 <= x0 || y1 <= y0) return;
+  const buckets = new Map();
+  let count = 0, lumSum = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = (y * pix.cw + x) * 4;
+      const r = pix.data[i], g = pix.data[i + 1], b = pix.data[i + 2];
+      lumSum += 0.299 * r + 0.587 * g + 0.114 * b;
+      const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3); // 每通道 32 档
+      let o = buckets.get(key);
+      if (!o) { o = [0, 0, 0, 0]; buckets.set(key, o); }
+      o[0]++; o[1] += r; o[2] += g; o[3] += b;
+      count++;
+    }
+  }
+  if (!count) return;
+  let best = null;
+  for (const o of buckets.values()) if (!best || o[0] > best[0]) best = o;
+  const share = best[0] / count;
+  const avgLum = lumSum / count;
+  if (share >= 0.34) {
+    const r = Math.round(best[1] / best[0]);
+    const g = Math.round(best[2] / best[0]);
+    const b = Math.round(best[3] / best[0]);
+    label.style.background = `rgb(${r},${g},${b})`;
+    label.style.color = (0.299 * r + 0.587 * g + 0.114 * b) < 118 ? "#fff" : "#111";
+  } else {
+    // 花背景（照片、曲线密集穿过）：退回半透明底，保证小字可读
+    const dark = avgLum < 118;
+    label.style.background = dark ? "rgba(20,20,20,0.82)" : "rgba(255,255,255,0.88)";
+    label.style.color = dark ? "#fff" : "#111";
+  }
+}
+
+/** 给图片包一层相对定位容器，把中文小字按实测位置摆到英文正下方。 */
+function renderImageZh(img, items) {
+  let wrap = img.parentElement;
+  if (!wrap || !wrap.classList.contains("img-zh-wrap")) {
+    wrap = document.createElement("span");
+    wrap.className = "img-zh-wrap";
+    img.parentNode.insertBefore(wrap, img);
+    wrap.appendChild(img);
+  }
+  wrap.querySelectorAll(".img-zh-layer").forEach((el) => el.remove());
+  const layer = document.createElement("span");
+  layer.className = "img-zh-layer";
+
+  // 1) 读像素 → 逐条把模型框吸附到真正的英文行（读不了像素就用原框）
+  const pix = readImageForLayout(img);
+  const W = img.naturalWidth || 1, H = img.naturalHeight || 1;
+  const boxes = items.map((it) => {
+    const box = refineImageZhBox(pix, it, W, H);
+    return Object.assign({}, it, box);
+  });
+  boxes.sort((a, b) => a.top - b.top);
+
+  // 2) 定字号：基准 = 英文行高 ×0.55（小字，约英文一半高）；再看离下一行还剩多少地方
+  const TOP_GAP = Math.max(0.7, H * 0.0012);   // 中文紧贴英文底边，留不到 1px
+  const LINE_H = 1.12;
+  boxes.forEach((b, i) => {
+    let font = Math.max(9, Math.min(16, b.lineUnit * 0.55));
+    let nextTop = H - 1.5;
+    for (let j = i + 1; j < boxes.length; j++) {
+      if (boxes[j].top > b.bottom + 2) { nextTop = boxes[j].top; break; }
+    }
+    const room = nextTop - (b.bottom + TOP_GAP) - 1.2;
+    const maxFit = room / LINE_H;
+    if (maxFit < font) font = Math.max(8.2, maxFit); // 地方不够就缩，绝不压到下一行英文
+    b.fontN = font;
+    b.labelTop = b.bottom + TOP_GAP;
+  });
+
+  // 3) 生成标签（先按原图像素坐标写 %，字号由 layoutImageZhLabels 按当前显示比例换算）
+  const labels = boxes.map((b) => {
+    const label = document.createElement("span");
+    label.className = "img-zh-label";
+    label.textContent = b.zh;
+    label.title = b.en;
+    label.dataset.fontN = b.fontN.toFixed(2);
+    label.style.left = (Math.max(0, b.left) / W * 100).toFixed(2) + "%";
+    label.style.top = (b.labelTop / H * 100).toFixed(2) + "%";
+    label.style.maxWidth = (Math.max(8, 100 - Math.max(0, b.left) / W * 100 - 0.6)).toFixed(2) + "%";
+    layer.appendChild(label);
+    return label;
+  });
+  wrap.appendChild(layer);
+  layoutImageZhLabels(wrap);
+  // 4) 底色：按每个标签实际占的矩形，从原图取「出现最多的颜色」
+  labels.forEach((label) => paintImageZhLabel(wrap, img, label, pix));
+
+  if (!wrap.dataset.imgZhObserved && window.ResizeObserver) {
+    wrap.dataset.imgZhObserved = "1";
+    new ResizeObserver(() => layoutImageZhLabels(wrap)).observe(wrap);
+  }
+}
+
+/** 当前显示尺寸变了（手机窄屏 / 窗口缩放）：字号按「原图字号 × 显示缩放」重算。 */
+function layoutImageZhLabels(wrap) {
+  const img = wrap.querySelector("img");
+  if (!img || !img.clientWidth || !img.naturalWidth) return;
+  const k = img.clientWidth / img.naturalWidth;
+  wrap.querySelectorAll(".img-zh-label").forEach((label) => {
+    const base = parseFloat(label.dataset.fontN);
+    let px = (isFinite(base) ? base : 12) * k;
+    label.style.fontSize = Math.max(5, px).toFixed(2) + "px";
+    // 极端长的译文别冲出图片右缘：超出就把这个标签再缩一点
+    let guard = 0;
+    while (label.scrollWidth > label.clientWidth + 1 && guard++ < 4) {
+      px *= 0.9;
+      label.style.fontSize = Math.max(5, px).toFixed(2) + "px";
+    }
+  });
+}
 
 /* ============================ 6. 全文翻译 ============================ */
 
@@ -3157,7 +3781,7 @@ $("theme-dark").onclick = () => applyTheme("dark", { persist: true });
 // pywebview 的 JS 桥接就绪后再同步一次（页面刚打开时可能还没注入）
 window.addEventListener("pywebviewready", () => syncWindowTheme(currentTheme));
 
-/* ---- 翻译模型设置：选厂商 + 填 API Key / Base URL / 模型名 ---- */
+/* ---- 翻译模型设置：云端 API / 本地模型 二选一 ---- */
 
 // 常见厂商的默认接口地址与模型名（选了厂商会自动填这两项，仍可手动改）
 const LLM_PRESETS = {
@@ -3168,23 +3792,122 @@ const LLM_PRESETS = {
   zhipu: { base_url: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash" },
 };
 
-/** 打开设置面板时，把后端当前的配置读回来填进表单。 */
-async function loadLlmSettings() {
-  try {
-    const s = await apiGet("/api/settings");
-    $("llm-api-key").value = s.api_key || "";
-    $("llm-base-url").value = s.base_url || "";
-    $("llm-model").value = s.model || "";
-    // 根据 base_url 反推是哪个厂商（匹配不到就选“自定义”）
-    let provider = "custom";
-    Object.keys(LLM_PRESETS).forEach((k) => {
-      if (LLM_PRESETS[k].base_url === s.base_url) provider = k;
-    });
-    $("llm-provider").value = provider;
-  } catch (err) {
-    /* 读不到就留空，不打断设置面板 */
+let llmEngine = "cloud";     // cloud | local
+let localInfo = null;        // /api/local-llm 的结果
+
+/** 切云端 / 本地：只切界面，不动配置；点保存才写。 */
+function applyLlmEngine(engine) {
+  llmEngine = engine === "local" ? "local" : "cloud";
+  $("llm-cloud").hidden = llmEngine !== "cloud";
+  $("llm-local").hidden = llmEngine !== "local";
+  Array.from($("llm-engine").querySelectorAll("button")).forEach((b) => {
+    b.classList.toggle("active", b.dataset.engine === llmEngine);
+  });
+
+  // 从本地切回云端时，表单里还留着 127.0.0.1 的地址，看着像"云端填了本地地址"。
+  // 自动换上当前选中的云端厂商默认值，避免用户以为保存错了。
+  if (llmEngine === "cloud") {
+    const url = ($("llm-base-url").value || "").trim();
+    if (/127\.0\.0\.1|localhost/.test(url)) {
+      const key = $("llm-provider").value;
+      const picked = LLM_PRESETS[key] ? key : "deepseek";
+      $("llm-provider").value = picked;
+      $("llm-base-url").value = LLM_PRESETS[picked].base_url;
+      $("llm-model").value = LLM_PRESETS[picked].model;
+      if (($("llm-api-key").value || "").trim() === "local") $("llm-api-key").value = "";
+    }
   }
 }
+
+/** 读本地模型清单（装了哪个模型 / 服务在不在跑）。 */
+async function loadLocalInfo() {
+  try {
+    localInfo = await apiGet("/api/local-llm");
+  } catch (err) {
+    localInfo = null;
+  }
+  const sel = $("llm-local-model");
+  const status = $("llm-local-status");
+  const url = $("llm-local-url");
+
+  if (!localInfo) {
+    status.className = "llm-status is-off";
+    status.innerHTML = '<i class="dot"></i><b>读不到本机模型信息</b>';
+    return;
+  }
+  if (localInfo.base_url) url.textContent = localInfo.base_url;
+
+  if (!localInfo.installed) {
+    sel.innerHTML = '<option value="">没有找到本地模型</option>';
+    sel.disabled = true;
+    status.className = "llm-status is-off";
+    status.innerHTML = '<i class="dot"></i><b>未安装</b>（local-llm/models 里没有 .gguf）';
+    $("llm-local-start").hidden = true;
+    return;
+  }
+
+  sel.disabled = false;
+  // 已经在跑就不必再显示「启动」按钮（禁用状态看着像坏掉的链接）
+  $("llm-local-start").hidden = !!localInfo.running;
+  $("llm-local-start").disabled = false;
+  if (!sel.options.length || !sel.value) {
+    sel.innerHTML = localInfo.models
+      .map((m) => `<option value="${m.file}">${m.label}（${m.size_mb} MB）</option>`)
+      .join("");
+  }
+  // 让下拉停在"当前正在用的那个模型"上
+  const cur = (localInfo.current_model || "").toLowerCase();
+  const hit = localInfo.models.find(
+    (m) => m.file.replace(/\.gguf$/i, "").toLowerCase() === cur
+  );
+  if (hit) sel.value = hit.file;
+
+  status.className = "llm-status " + (localInfo.running ? "is-on" : "is-off");
+  status.innerHTML = localInfo.running
+    ? `<i class="dot"></i><b>运行中</b>· 端口 ${localInfo.port}`
+    : '<i class="dot"></i><b>未启动</b>· 打开软件时自动加载';
+}
+
+/** 打开设置面板时，把后端当前的配置读回来填进表单。 */
+async function loadLlmSettings() {
+  let s = null;
+  try {
+    s = await apiGet("/api/settings");
+  } catch (err) {
+    s = null;
+  }
+  await loadLocalInfo();
+
+  const isLocal = !!(s && /127\.0\.0\.1|localhost/.test(s.base_url || ""));
+  applyLlmEngine(isLocal ? "local" : "cloud");
+
+  if (!s) return;
+  $("llm-api-key").value = s.api_key || "";
+  $("llm-base-url").value = s.base_url || "";
+  $("llm-model").value = s.model || "";
+  // 根据 base_url 反推是哪个厂商（匹配不到就选“自定义”）
+  let provider = "custom";
+  Object.keys(LLM_PRESETS).forEach((k) => {
+    if (LLM_PRESETS[k].base_url === s.base_url) provider = k;
+  });
+  $("llm-provider").value = provider;
+
+  // ---- 查词引擎 ----
+  applyLookupEngine(s.lookup_engine === "same" ? "same" : "cloud");
+  $("lookup-api-key").value = s.lookup_api_key || "";
+  $("lookup-base-url").value = s.lookup_base_url || "";
+  $("lookup-model").value = s.lookup_model || "";
+  let lkProvider = "custom";
+  Object.keys(LLM_PRESETS).forEach((k) => {
+    if (LLM_PRESETS[k].base_url === s.lookup_base_url) lkProvider = k;
+  });
+  $("lookup-provider").value = lkProvider;
+}
+
+$("llm-engine").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-engine]");
+  if (btn) applyLlmEngine(btn.dataset.engine);
+});
 
 // 切换厂商 → 自动填好默认的 Base URL 与模型名
 $("llm-provider").onchange = () => {
@@ -3195,28 +3918,107 @@ $("llm-provider").onchange = () => {
   }
 };
 
-/** 收集表单里的模型配置。 */
+/** 收集表单里的模型配置（本地模式下地址/Key 由系统决定，不让手填）。 */
 function collectLlmSettings() {
-  return {
-    provider: $("llm-provider").value,
-    api_key: $("llm-api-key").value.trim(),
-    base_url: $("llm-base-url").value.trim(),
-    model: $("llm-model").value.trim(),
-  };
+  const body = llmEngine === "local"
+    ? {
+        provider: "local",
+        api_key: "local",
+        base_url: (localInfo && localInfo.base_url) || "http://127.0.0.1:8080/v1",
+        // 模型名用文件名（去掉 .gguf）：llama-server 启动时的 --alias 就是这个
+        model: ($("llm-local-model").value || "").replace(/\.gguf$/i, ""),
+      }
+    : {
+        provider: $("llm-provider").value,
+        api_key: $("llm-api-key").value.trim(),
+        base_url: $("llm-base-url").value.trim(),
+        model: $("llm-model").value.trim(),
+      };
+
+  // 查词引擎：独立于全文翻译，随同一次「保存」提交
+  body.lookup_engine = $("lookup-engine").value;
+  if (body.lookup_engine === "cloud") {
+    body.lookup_api_key = $("lookup-api-key").value.trim();
+    body.lookup_base_url = $("lookup-base-url").value.trim();
+    body.lookup_model = $("lookup-model").value.trim();
+  }
+  return body;
 }
+
+/** 查词引擎切「跟随翻译引擎」时，把云端那几行收起来。 */
+function applyLookupEngine(engine) {
+  const isCloud = engine !== "same";
+  $("lookup-cloud").hidden = !isCloud;
+  $("lookup-engine").value = isCloud ? "cloud" : "same";
+}
+
+$("lookup-engine").onchange = () => applyLookupEngine($("lookup-engine").value);
+
+$("lookup-provider").onchange = () => {
+  const preset = LLM_PRESETS[$("lookup-provider").value];
+  if (preset) {
+    $("lookup-base-url").value = preset.base_url;
+    $("lookup-model").value = preset.model;
+  }
+};
+
+$("lookup-test").onclick = async () => {
+  const body = {
+    target: "lookup",
+    lookup_api_key: $("lookup-api-key").value.trim(),
+    lookup_base_url: $("lookup-base-url").value.trim(),
+    lookup_model: $("lookup-model").value.trim(),
+  };
+  if (!(body.lookup_api_key && body.lookup_base_url && body.lookup_model)) {
+    return toast("请先填完整查词的 API Key / Base URL / 模型名");
+  }
+  const btn = $("lookup-test");
+  btn.disabled = true;
+  btn.textContent = "测试中…";
+  try {
+    const r = await apiPost("/api/settings/test", body);
+    toast("查词引擎：" + (r.message || "连接成功"));
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "测试查词连接";
+  }
+};
 
 // 「保存」→ 写进 config.ini 并立即生效（后端会顺手换掉在用的翻译器）
 $("llm-save").onclick = async () => {
   const body = collectLlmSettings();
-  if (!body.api_key) return toast("请先填写 API Key");
-  if (!body.base_url) return toast("请先填写 Base URL");
-  if (!body.model) return toast("请先填写模型名");
+  if (llmEngine === "local") {
+    if (!body.model) return toast("没选到本地模型，先在 local-llm/models 里放一个 .gguf");
+  } else {
+    if (!body.api_key) return toast("请先填写 API Key");
+    if (!body.base_url) return toast("请先填写 Base URL");
+    if (!body.model) return toast("请先填写模型名");
+  }
 
   const btn = $("llm-save");
+  if (body.lookup_engine === "cloud") {
+    if (!(body.lookup_api_key && body.lookup_base_url && body.lookup_model)) {
+      return toast("查词引擎选了「云端」，请把查词的 Key / 地址 / 模型填完整，或改成「跟随翻译引擎」");
+    }
+  }
   btn.disabled = true;
   try {
     await apiPost("/api/settings", body);
-    toast("已保存，立即生效");
+    // 本地模式：如果服务还没起，顺手拉起来，省得用户以为没生效
+    if (llmEngine === "local" && localInfo && !localInfo.running) {
+      toast("已保存，正在加载本地模型…");
+      try {
+        await apiPost("/api/local-llm/start", {});
+        toast("已保存，本地模型就绪");
+      } catch (err) {
+        toast("已保存，但本地服务没起来：" + err.message);
+      }
+      await loadLocalInfo();
+    } else {
+      toast("已保存，立即生效");
+    }
   } catch (err) {
     toast(err.message);
   } finally {
@@ -3224,11 +4026,31 @@ $("llm-save").onclick = async () => {
   }
 };
 
+// 「启动本地服务」→ 立刻拉起（保存过本地配置才有意义）
+$("llm-local-start").onclick = async () => {
+  const btn = $("llm-local-start");
+  btn.disabled = true;
+  btn.textContent = "启动中…";
+  try {
+    await apiPost("/api/local-llm/start", {});
+    await loadLocalInfo();
+    toast("本地服务已启动");
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "启动本地服务";
+  }
+};
+
 // 「测试连接」→ 用表单里的配置发一次最小请求
 $("llm-test").onclick = async () => {
   const body = collectLlmSettings();
-  if (!(body.api_key && body.base_url && body.model)) {
+  if (llmEngine !== "local" && !(body.api_key && body.base_url && body.model)) {
     return toast("请先填完整 API Key / Base URL / 模型名");
+  }
+  if (llmEngine === "local" && !body.model) {
+    return toast("还没选本地模型");
   }
   const btn = $("llm-test");
   btn.disabled = true;

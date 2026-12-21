@@ -18,6 +18,7 @@ translator.py —— AI 翻译层
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import threading
@@ -50,6 +51,19 @@ class RetryableAPIError(Exception):
 # ======================================================================
 # 提示词（Prompt）集中放在这里，方便统一修改
 # ======================================================================
+# 本机回环地址一律不走系统代理。
+# 开着 Clash / V2Ray 时 HTTP_PROXY 会把 127.0.0.1:8080 的请求也转出去，
+# llama.cpp 收到被改写过的请求会间歇性回 404 File Not Found。
+# 这里在进程级补上 NO_PROXY，比给每个 client 单独配 http_client 更稳。
+import os as _os
+
+_no_proxy = _os.environ.get("NO_PROXY", "")
+for _host in ("127.0.0.1", "localhost", "::1"):
+    if _host not in _no_proxy:
+        _no_proxy = f"{_host},{_no_proxy}" if _no_proxy else _host
+_os.environ["NO_PROXY"] = _no_proxy
+_os.environ["no_proxy"] = _no_proxy
+
 SYSTEM_TRANSLATE = (
     "你是一位资深文学翻译家，负责把一本英文书逐段翻译成流畅自然、符合中文阅读习惯的中文。\n"
     "你会收到一个 JSON 对象，包含三个字段：\n"
@@ -203,10 +217,22 @@ class Translator:
     def __init__(self, cfg, store):
         self.cfg = cfg
         self.store = store
+        # 本地模型（127.0.0.1）必须绕开系统代理：
+        # 开着 Clash 之类的代理时，HTTP_PROXY 会把 localhost 的请求也转走，
+        # llama.cpp 收到的是被改写过的请求，直接回 404 File Not Found。
+        client_kwargs = {}
+        if self.is_mt_model:
+            try:
+                import httpx
+                client_kwargs["http_client"] = httpx.Client(
+                    trust_env=False, timeout=cfg.request_timeout)
+            except Exception:
+                pass
         self.client = OpenAI(
-            api_key=cfg.api_key,
+            api_key=cfg.api_key or "local",
             base_url=cfg.base_url,
             timeout=cfg.request_timeout,
+            **client_kwargs,
         )
         # 动态构建“带退避重试”的聊天函数（重试次数来自配置）
         self._chat = retry(
@@ -217,14 +243,237 @@ class Translator:
             reraise=True,
         )(self._raw_chat)
 
+        # ---- 查词（词典）专用的第二个客户端 ----
+        # 全文翻译可以用本地小模型（快、免费），但本地翻译模型只会给一句译文，
+        # 没有音标/词性/例句。所以查词单独配一套云端引擎：翻译走本地、查词走云端。
+        self.dict_client = None
+        self.dict_model = ""
+        self.dict_is_mt = False
+        self._init_lookup_client(cfg)
+
+        # ---- 图片翻译专用的视觉客户端 ----
+        # 凭据复用查词那套云端配置（config 里 [vision] 已做好回退），
+        # 只是模型名换成能看图的视觉模型；正文翻译的本地模型完全不受影响。
+        self.vision_client = None
+        self.vision_model = (getattr(cfg, "vision_model", "")
+                             or "deepseek-v4-flash-vision-exp")
+        self._init_vision_client(cfg)
+        self._vision_chat = retry(
+            stop=stop_after_attempt(cfg.max_retries),
+            wait=wait_exponential(multiplier=cfg.retry_wait_base,
+                                  min=cfg.retry_wait_base, max=60),
+            retry=retry_if_exception_type(RetryableAPIError),
+            reraise=True,
+        )(self._raw_vision_chat)
+        self._dict_chat = retry(
+            stop=stop_after_attempt(cfg.max_retries),
+            wait=wait_exponential(multiplier=cfg.retry_wait_base,
+                                  min=cfg.retry_wait_base, max=60),
+            retry=retry_if_exception_type(RetryableAPIError),
+            reraise=True,
+        )(self._raw_dict_chat)
+
+    # ------------------------------------------------------------------
+    # 查词引擎：独立于翻译引擎
+    # ------------------------------------------------------------------
+    def _init_lookup_client(self, cfg) -> None:
+        """按 [lookup] 配置建词典客户端；配置不全就保持 None（退回跟随翻译引擎）。"""
+        engine = (getattr(cfg, "lookup_engine", "same") or "same").lower()
+        if engine != "cloud":
+            return
+        key = (getattr(cfg, "lookup_api_key", "") or "").strip()
+        base = (getattr(cfg, "lookup_base_url", "") or "").strip().rstrip("/")
+        model = (getattr(cfg, "lookup_model", "") or "").strip()
+        if not (key and base and model):
+            return
+        # 和翻译引擎是同一套（地址+模型都相同）→ 不必再造一个客户端
+        if base == (cfg.base_url or "").rstrip("/") and model == cfg.model:
+            return
+
+        kwargs = {}
+        is_local = "127.0.0.1" in base or "localhost" in base
+        if is_local:
+            try:
+                import httpx
+                kwargs["http_client"] = httpx.Client(
+                    trust_env=False, timeout=cfg.request_timeout)
+            except Exception:
+                pass
+        try:
+            self.dict_client = OpenAI(
+                api_key=key, base_url=base, timeout=cfg.request_timeout, **kwargs)
+        except Exception:
+            self.dict_client = None
+            return
+        self.dict_model = model
+        self.dict_is_mt = (
+            is_local
+            or "hy-mt" in model.lower()
+            or "hunyuan-mt" in model.lower()
+        )
+
+    def _init_vision_client(self, cfg) -> None:
+        """按 [vision] 配置建视觉客户端；配置不全就保持 None（图片翻译静默跳过）。"""
+        key = (getattr(cfg, "vision_api_key", "") or "").strip()
+        base = (getattr(cfg, "vision_base_url", "") or "").strip().rstrip("/")
+        if not (key and base and self.vision_model):
+            return
+        # 本地翻译模型（llama.cpp）看不了图：地址是本机就别建，免得白发请求。
+        if "127.0.0.1" in base or "localhost" in base:
+            return
+        # 和查词是同一套地址 → 复用词典客户端，只在调用时换模型名。
+        if self.dict_client is not None and base == (
+                getattr(cfg, "lookup_base_url", "") or "").rstrip("/"):
+            self.vision_client = self.dict_client
+            return
+        try:
+            self.vision_client = OpenAI(
+                api_key=key, base_url=base, timeout=cfg.request_timeout)
+        except Exception:
+            self.vision_client = None
+
+    def _raw_vision_chat(self, messages: List[dict]) -> str:
+        """图片翻译专用：走视觉客户端 + 视觉模型名。"""
+        return self._raw_chat(messages, json_mode=True, temperature=0.1,
+                              client=self.vision_client,
+                              model=self.vision_model)
+
+    # ------------------------------------------------------------------
+    # 图片翻译：图表里的英文 → 中文（带位置坐标）
+    # ------------------------------------------------------------------
+    def translate_image(self, image_bytes: bytes, mime: str) -> List[dict]:
+        """
+        把一张图片发给云端视觉模型，返回图中英文「文字块」的清单：
+        [{"en": 原文, "zh": 中文, "x": 左, "y": 上, "w": 宽, "h": 高}, ...]
+        坐标是图片宽/高的百分比（0~100），x/y 为整块英文左上角。
+
+        ⚠️ 按「文字块」而不是按「行」返回（2026-12-21 晚改）：
+        像 "Including social / transfers in kind" 这种被宽度折成两行的词组，
+        必须合成一条并整块翻译；逐行翻出来的是「包括实物」+「社会转移」这样的
+        半句话，既拼不成一句，也没地方在每行下面各塞一行中文（会盖住下一行英文）。
+        前端在整块最后一行英文下面只放一条完整中文，整齐也不挡字。
+
+        无文字（纯照片）返回空列表。失败抛 Fatal/RetryableAPIError。
+        """
+        if self.vision_client is None:
+            raise FatalAPIError(
+                "图片翻译未配置：请检查 config.ini 的 [lookup] 云端配置"
+                "与 [vision] model。")
+        data_uri = "data:{};base64,{}".format(
+            mime, base64.b64encode(image_bytes).decode("ascii"))
+        prompt = (
+            "你是图表双语排版助手。看这张图片，把其中所有需要翻译的英文文字块"
+            "（标题、副标题、图例、标注、脚注、数据来源等）翻译成简体中文。\n"
+            "要求：\n"
+            "1. 只输出一个 JSON 对象，格式："
+            '{"items":[{"en":"英文原文","zh":"中文译文","x":0,"y":0,"w":0,"h":0}]}\n'
+            "2. 同一个完整意思的英文如果因为宽度折成了多行（比如图中的图例标注分成两行），"
+            "必须合并成一条：en 用空格连接各行原文，zh 给出整个词组的完整中文，"
+            "不要拆成两条分别翻译。\n"
+            "3. x、y 是整块英文左上角在图片中的位置，w、h 是整块英文（包含所有折行）"
+            "的宽和高，全部用图片宽/高的百分比表示（0~100，可以带小数）。"
+            "框要贴合实际文字：y+h 是最后一行英文的底边，不要多留空白，也不要切掉文字。\n"
+            "4. 跳过纯数字、年份、坐标轴刻度、页码这类不需要翻译的内容。\n"
+            "5. 不要遗漏小字脚注，也不要编造原文里没有的英文。\n"
+            "6. 图片里没有英文文字（纯照片）时输出 {\"items\":[]}。\n"
+            "7. 不要输出 JSON 以外的任何文字。"
+        )
+        # 图片只能放在 user 消息里（放 system/assistant 会被服务端拒绝）。
+        reply = self._vision_chat([{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url",
+                 "image_url": {"url": data_uri, "detail": "high"}},
+            ],
+        }])
+        try:
+            data = _extract_json(reply)
+            items = data.get("items") if isinstance(data, dict) else None
+        except Exception:
+            items = None
+        if not isinstance(items, list):
+            # 兜底：模型直接返回了 JSON 数组
+            try:
+                parsed = json.loads(reply)
+                items = parsed if isinstance(parsed, list) else []
+            except Exception:
+                raise FatalAPIError("图片翻译结果解析失败，模型返回的不是 JSON。")
+        out = []
+        for it in items[:60]:
+            if not isinstance(it, dict):
+                continue
+            en = str(it.get("en") or "").strip()
+            zh = str(it.get("zh") or "").strip()
+            if not en or not zh:
+                continue
+            if re.fullmatch(r"[0-9\s.,%+\-–—/()]+", en):
+                continue  # 纯数字/刻度不译
+            try:
+                x = float(it.get("x")); y = float(it.get("y"))
+                w = float(it.get("w")); h = float(it.get("h"))
+            except (TypeError, ValueError):
+                continue
+            # 坐标钳制到合法范围，模型偶尔会给出略超界的数
+            x = min(max(x, 0.0), 99.0); y = min(max(y, 0.0), 99.0)
+            w = min(max(w, 1.0), 100.0 - x); h = min(max(h, 0.5), 100.0 - y)
+            out.append({"en": en, "zh": zh,
+                        "x": round(x, 2), "y": round(y, 2),
+                        "w": round(w, 2), "h": round(h, 2)})
+        return out
+
+    @property
+    def lookup_engine_name(self) -> str:
+        """给设置面板显示用：现在查词到底走哪套。"""
+        if self.dict_client is not None:
+            return f"cloud:{self.dict_model}"
+        return f"same:{self.cfg.model}"
+
     # ------------------------------------------------------------------
     # 底层：一次聊天调用
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # 纯翻译模型（Hy-MT2 这类）适配
+    # ------------------------------------------------------------------
+    # 这类模型只会"翻译"，不会按 JSON 输出：让它返回 {"translations":[...]}
+    # 时它会把模板原样抄回来，或者直接给 {}。所以本地模型走"逐段纯文本"，
+    # 不碰 json_mode，也不做术语表/摘要那套结构化提示。
+    @property
+    def is_mt_model(self) -> bool:
+        base = (self.cfg.base_url or "").lower()
+        model = (self.cfg.model or "").lower()
+        return ("127.0.0.1" in base or "localhost" in base
+                or "hy-mt" in model or "hunyuan-mt" in model)
+
+    def _mt_translate(self, text: str, glossary: Optional[dict] = None) -> str:
+        """用官方推荐的一句话模板翻译一段；术语表以"参考译法"的形式塞进提示。
+
+        指令必须用英文：Hy-MT2-7B 对这版中文模板会直接把原文原样回显
+        （2026-11-22 实测，「翻译为简体中文」「翻译为中文」两种写法都是 echo，
+        英文模板在 1.8B / 7B 上都正常）。
+        """
+        text = (text or "").strip()
+        if not text:
+            return ""
+        prompt = ""
+        if glossary:
+            pairs = [f"{k} translates to {v}" for k, v in list(glossary.items())[:30]]
+            prompt += "Reference the following translations:\n" + "\n".join(pairs) + "\n\n"
+        prompt += ("Translate the following segment into Chinese, without additional "
+                   f"explanation.\n\n{text}")
+        return self._raw_chat([{"role": "user", "content": prompt}]).strip()
+
     def _raw_chat(self, messages: List[dict], json_mode: bool = False,
-                  temperature: Optional[float] = None) -> str:
-        """真正发起一次 API 请求；异常已分类为 Fatal/Retryable。"""
+                  temperature: Optional[float] = None,
+                  client=None, model: Optional[str] = None) -> str:
+        """真正发起一次 API 请求；异常已分类为 Fatal/Retryable。
+
+        client / model 可覆盖：查词用的词典引擎是另一个客户端，
+        共用这一套错误分类与重试逻辑。
+        """
+        cli = client or self.client
         kwargs = {
-            "model": self.cfg.model,
+            "model": model or self.cfg.model,
             "messages": messages,
             "temperature": self.cfg.temperature if temperature is None else temperature,
         }
@@ -232,13 +481,13 @@ class Translator:
             kwargs["response_format"] = {"type": "json_object"}
 
         try:
-            resp = self.client.chat.completions.create(**kwargs)
+            resp = cli.chat.completions.create(**kwargs)
         except openai.BadRequestError:
             # 有些服务商不支持 response_format，去掉后重试一次
             if json_mode:
                 kwargs.pop("response_format", None)
                 try:
-                    resp = self.client.chat.completions.create(**kwargs)
+                    resp = cli.chat.completions.create(**kwargs)
                 except Exception as exc2:
                     raise _classify_error(exc2)
             else:
@@ -247,6 +496,13 @@ class Translator:
             raise _classify_error(exc)
 
         return (resp.choices[0].message.content or "").strip()
+
+    def _raw_dict_chat(self, messages: List[dict], json_mode: bool = False,
+                       temperature: Optional[float] = None) -> str:
+        """查词专用：走词典客户端。"""
+        return self._raw_chat(messages, json_mode=json_mode,
+                              temperature=temperature,
+                              client=self.dict_client, model=self.dict_model)
 
     # ------------------------------------------------------------------
     # 1) 生成术语表
@@ -260,6 +516,8 @@ class Translator:
         texts = [s["source"].strip() for s in segments if s["source"].strip()]
         if not texts:
             return {}
+        if self.is_mt_model:
+            return {}   # 纯翻译模型不做术语抽取（要求 JSON 会得到空结果）
 
         # 等距抽样，控制 token 成本
         n = self.cfg.glossary_sample
@@ -299,6 +557,12 @@ class Translator:
         一次翻译多段文本，要求返回等长的译文数组。
         返回数量不一致时会重试，最多 3 次，仍不一致则抛异常（由上层降级处理）。
         """
+        if self.is_mt_model:
+            out: List[str] = []
+            for t in texts:
+                out.append(self._mt_translate(t, glossary))
+            return out
+
         payload = {
             "glossary": glossary or {},
             "summary": summary or "",
@@ -389,14 +653,59 @@ class Translator:
         """
         查词典：返回结构化词条 {"word", "phonetic", "entries":[{pos, meaning}], "example", "example_zh"}。
 
-        结果缓存在 phrase_cache 表里（键加了 dict| 前缀，和点词翻译的缓存分开），
+        走哪个引擎由 [lookup] 决定，与「全文翻译」用的引擎解耦：
+          * 配了云端词典（默认 DeepSeek）→ 永远走云端，拿得到音标/词性/例句；
+          * 没配 → 跟随翻译引擎；若翻译引擎是本地纯翻译模型，只能给一句译文。
+
+        结果缓存在 phrase_cache 表里（键里带引擎标记，切换引擎不会串味），
         所以同一个词查第二次不再花钱。
         """
         text = (text or "").strip()
         if not text:
             return {}
 
-        cache_key = hash_text("dict|" + text.lower())
+        # ① 有独立词典引擎：默认云端，结构化输出
+        if self.dict_client is not None:
+            if self.dict_is_mt:
+                return self._lookup_plain(text, self._mt_translate_via_dict, "mt2")
+            return self._lookup_structured(text, self._dict_chat, "cloud")
+
+        # ② 没有独立词典引擎：跟随翻译引擎（老行为）
+        if self.is_mt_model:
+            return self._lookup_plain(text, self._mt_translate, "mt")
+        return self._lookup_structured(text, self._chat, "main")
+
+    def _mt_translate_via_dict(self, text: str) -> str:
+        """把词典客户端当成纯翻译模型用（[lookup] 被指到本地模型时才会走到）。"""
+        prompt = ("Translate the following segment into Chinese, without additional "
+                  f"explanation.\n\n{text}")
+        return self._dict_chat([{"role": "user", "content": prompt}]).strip()
+
+    def _lookup_plain(self, text: str, translate_fn, tag: str) -> dict:
+        """纯翻译模型只能给译文：词性、音标留空。"""
+        cache_key = hash_text(f"dict|{tag}|{text.lower()}")
+        cached = self.store.get_phrase(cache_key)
+        if cached:
+            try:
+                return json.loads(cached)
+            except json.JSONDecodeError:
+                pass
+        try:
+            zh = translate_fn(text)
+        except FatalAPIError:
+            raise
+        except Exception:
+            zh = ""
+        entry = {"word": text, "phonetic": "",
+                 "entries": [{"pos": "", "meaning": zh}] if zh else [],
+                 "example": "", "example_zh": ""}
+        if zh:
+            self.store.set_phrase(cache_key, text, json.dumps(entry, ensure_ascii=False))
+        return entry
+
+    def _lookup_structured(self, text: str, chat_fn, tag: str) -> dict:
+        """通用大模型当词典：要求返回 JSON 词条（音标/词性/释义/例句）。"""
+        cache_key = hash_text(f"dict|{tag}|{text.lower()}")
         cached = self.store.get_phrase(cache_key)
         if cached:
             try:
@@ -404,7 +713,7 @@ class Translator:
             except json.JSONDecodeError:
                 pass  # 缓存坏了就重新查
 
-        reply = self._chat(
+        reply = chat_fn(
             [
                 {"role": "system", "content": SYSTEM_DICTIONARY},
                 {"role": "user", "content": text},

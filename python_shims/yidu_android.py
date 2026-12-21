@@ -46,7 +46,7 @@ _DEFAULT_CONFIG = """; 译读 · 英文阅读器（安卓版）配置文件
 ; API Key 可以稍后在 App 里的「设置」面板填写，也可以直接编辑本文件
 
 [api]
-api_key    = sk-not-configured
+api_key    = sk-xxxxxxxxxxxxxxxx
 base_url   = https://api.deepseek.com/v1
 model      = deepseek-chat
 
