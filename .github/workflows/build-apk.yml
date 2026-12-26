@@ -51,7 +51,11 @@ jobs:
           Copy-Item $exe.FullName portable/
           Copy-Item static/app.js,static/style.css,static/brand.png portable/static/
           Compress-Archive -Path portable/* -DestinationPath Yidu-Windows.zip
-          gh release view $tag *> $null
+          $published = gh release view $tag --json assets --jq '.assets[].name' 2>$null
+          if ($LASTEXITCODE -eq 0 -and $published -contains 'Yidu-Windows.zip' -and $published -contains 'EPUBReader.exe') {
+            Write-Host "Windows $version 已发布，更新二进制请递增版本号。"
+            exit 0
+          }
           if ($LASTEXITCODE) {
             gh release create $tag --target $env:GITHUB_SHA --title "译读 Windows $version" --notes "解压 ZIP 后打开 EPUBReader.exe。升级请同时替换 EXE 和随包的三个静态文件，保留书库与配置。模型和推理引擎需另行安装。"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -106,7 +110,9 @@ jobs:
                       assert name + '.pyc' in app.namelist(), name
           PY
           SIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
-          "$SIGNER" verify --verbose --print-certs yidu-1.0-debug.apk | tee /tmp/sig
+          # minSdk 24 默认只检查 v2 及更高版本。把校验下限临时降到 23 来同时验证 v1。
+          "$SIGNER" verify --print-certs yidu-1.0-debug.apk
+          "$SIGNER" verify --min-sdk-version 23 --verbose --print-certs yidu-1.0-debug.apk | tee /tmp/sig
           grep -q '^Verified using v1 .*: true' /tmp/sig
           grep -q '^Verified using v2 .*: true' /tmp/sig
           sha256sum yidu-1.0-debug.apk
