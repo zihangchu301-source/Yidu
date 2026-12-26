@@ -63,7 +63,7 @@
   let longPressTimer = null;
   let longPressCard = null;
   let longPressStart = null;
-  let suppressClick = false;
+  let longPressTriggered = false;
 
   function cancelLongPress() {
     clearTimeout(longPressTimer);
@@ -73,24 +73,20 @@
   }
 
   function triggerBookDelete(card) {
-    if (!card || card.dataset.yiduDeleting === "1") return;
-    card.dataset.yiduDeleting = "1";
-    const del = card.querySelector(".book-del");
-    if (del) del.click();                    // 弹出「确定删除」确认框
+    const del = card?.querySelector(".book-del");
+    if (!del || longPressTriggered || !document.getElementById("confirm-modal").hidden) return;
+    del.click();
+    longPressTriggered = true;
     if (navigator.vibrate) navigator.vibrate(30);
-    // 长按结束后 WebView 还会补发一个 click，别让它顺手把书打开
-    suppressClick = true;
-    setTimeout(() => {
-      suppressClick = false;
-      delete card.dataset.yiduDeleting;
-    }, 900);
   }
 
   bookGrid.addEventListener("touchstart", (e) => {
-    const card = e.target.closest && e.target.closest(".book-card");
-    const p = e.touches && e.touches[0];
-    if (!card || !p) return;
     cancelLongPress();
+    if (e.touches.length !== 1) return;
+    longPressTriggered = false;
+    const card = e.target.closest(".book-card");
+    if (!card) return;
+    const p = e.touches[0];
     longPressCard = card;
     longPressStart = { x: p.clientX, y: p.clientY };
     longPressTimer = setTimeout(() => {
@@ -109,9 +105,17 @@
         Math.abs(p.clientY - longPressStart.y) > 14) cancelLongPress();
   }, { passive: true });
 
-  ["touchend", "touchcancel"].forEach((name) => {
-    bookGrid.addEventListener(name, cancelLongPress, { passive: true });
-  });
+  // 长按弹窗出现后，松手产生的合成点击会落在遮罩甚至确认按钮上。
+  // 只取消已触发长按的这次 touchend，保留滚动和下一次正常点击。
+  bookGrid.addEventListener("touchend", (e) => {
+    if (longPressTriggered && e.cancelable) e.preventDefault();
+    longPressTriggered = false;
+    cancelLongPress();
+  }, { passive: false });
+  bookGrid.addEventListener("touchcancel", () => {
+    longPressTriggered = false;
+    cancelLongPress();
+  }, { passive: true });
 
   // 系统长按事件兜底：有些 WebView 的 touch 定时器会被省电策略延后
   bookGrid.addEventListener("contextmenu", (e) => {
@@ -121,13 +125,6 @@
     cancelLongPress();
     triggerBookDelete(card);
   });
-
-  bookGrid.addEventListener("click", (e) => {
-    if (!suppressClick) return;
-    suppressClick = false;
-    e.preventDefault();
-    e.stopPropagation();
-  }, true);
 
   let tapStart = null;
   document.addEventListener("touchstart", (e) => {

@@ -50,6 +50,18 @@ def check(browser, port, width, height):
         back = page.evaluate("scrollY")
         assert back < y - 40, (width, "cannot scroll back", y, back)
         print(f"{width}x{height}, x={x}, scrollY {y} -> {back}")
+    if width == 390:
+        # A touch release over the new backdrop used to dismiss the dialog.
+        box = page.locator(".cover-wrap").first.bounding_box()
+        session.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [
+            {"x": box["x"] + 50, "y": box["y"] + 60, "id": 1}]})
+        page.wait_for_timeout(750)
+        session.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        page.wait_for_timeout(250)
+        assert page.is_visible("#confirm-modal"), "release dismissed deletion prompt"
+        page.locator("#confirm-cancel").tap()
+        assert page.locator(".book-card").count() == 16
+        print("long press and cancel OK")
     assert not errors, errors
     page.close()
 

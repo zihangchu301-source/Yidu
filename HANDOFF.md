@@ -2,11 +2,18 @@
 
 本文是唯一的项目交接入口。安装与截图见 [README](README.md)，同步协议和建表文件见 [同步说明](docs/cloud-sync.md)、[SQL](docs/supabase_schema.sql)。
 
+## 安装
+
+- Windows 解压 ZIP 到可写目录，打开 EPUBReader.exe。升级前退出程序，替换 EXE 和包内三个静态文件，保留配置、state、static/books 和 local-llm。
+- Android 7 及以上 ARM 设备下载带版本号的 APK。已安装的用户也可在应用内检查更新。请保留原应用和数据。
+- 导入 EPUB 即可阅读。新译文需在设置中选择服务。配置外部翻译、查词或图像服务会将相应文字或图片发给所选服务。可选同步说明见 [云端配置](docs/cloud-sync.md)。
+- Windows 本地翻译需另行获取许可允许使用的 GGUF 模型和适配 NVIDIA 的 llama.cpp Windows x64 CUDA 12.4 运行包及配套 DLL。运行库解压到应用旁的 local-llm/llama，权重放入 local-llm/models，在翻译设置中选本地模型并重启。
+
 ## 本次更新
 
 - Windows 1.3.1 和 Android 共用 Yidu 显示名与米白色日出书页图标。保留 EPUBReader.exe、Android 包名 com.zihang.yidu、原签名及原有数据目录。下载记录识别兼容旧中文名称。
 - Android 书架由页面根元素滚动。旧样式在 body 同时设置横向裁切和禁止滚动传递，导致这个等高容器吞掉上下滑动。保持 body 默认溢出行为，仅在 html 设置横向裁切和边界策略。正文和目录保留独立滚动。
-- 复现时 390 × 844 的书架有 2,375 px 高，旧版滑动后 scrollY 仍为 0。相同手势修复后移动 339 px，反向滑动回到 0。另测 360 × 640 和 812 × 375。合并前检查长按、打开图书、目录与底栏。自动化没有覆盖真实设备厂商的所有 WebView。
+- 复现时 390 × 844 的书架有 2,375 px 高，旧版滑动后 scrollY 仍为 0。相同手势修复后移动 339 px，反向滑动回到 0。另测 360 × 640 和 812 × 375。长按封面时仅在触发确认框后取消本次松手的合成点击。已测长按取消、末行可见、打开最后一本书和返回后继续滑动。自动化没有覆盖真实设备厂商的所有 WebView。
 - 在安装了 Chrome、Playwright 和项目 Python 依赖的环境执行 `python tests/scroll_android.py`。也可以追加 APK 路径直接测试包内模板、脚本与样式。发布工作流会在上传前运行这项检查。
 - 维护图标时编辑 `tools/yidu.svg`，保留背景与前景分组。生成器只在开发时需要 Node.js 和 resvg。安卓 7 使用五档位图，8 以上使用自适应图层，13 以上增加主题单色层。改图标后一起更新 EXE、根目录图标、网页资源和 APK。
 
@@ -78,7 +85,7 @@ node tools/make_icon.cjs
 
 ## 引擎选择与复测
 
-这里的 CUDA 和 Vulkan 是同一套 llama.cpp 的不同计算后端。当前实际使用 Hy‑MT3‑7B‑IQ2 GGUF。早期文档中的 Hy‑MT2 和 Ollama 不代表本次安装。仅保留一个 `local-llm/llama/llama-server.exe` 及其 DLL。安装方式见 [README](README.md)，对应 [上游稳定发布](https://github.com/ggml-org/llama.cpp/releases/tag/v1.2.0) 和 [b13368](https://github.com/ggml-org/llama.cpp/releases/tag/b13368)。
+这里的 CUDA 和 Vulkan 是同一套 llama.cpp 的不同计算后端。当前实际使用 Hy‑MT3‑7B‑IQ2 GGUF。早期文档中的 Hy‑MT2 和 Ollama 不代表本次安装。仅保留一个 `local-llm/llama/llama-server.exe` 及其 DLL。安装方式见本文开头，对应 [上游稳定发布](https://github.com/ggml-org/llama.cpp/releases/tag/v1.2.0) 和 [b13368](https://github.com/ggml-org/llama.cpp/releases/tag/b13368)。
 
 同一 RTX 4050 Laptop 6 GB、相同权重和提示、温度 0、种子 42，每种配置 3 次独立启动，预热后 4 条串行和 4 条并发。下表是同批次中位数，显存取整卡使用量相对启动前的差值。桌面后台负载会影响结果。
 
@@ -96,7 +103,7 @@ CUDA 并发耗时缩短 30.4%，多占约 649 MiB，适合这台 NVIDIA 电脑�
 
 ## 验证、打包与回退
 
-根目录使用 Windows PowerShell，环境创建见 README。测试使用临时目录。`YIDU_HOME` 要在导入配置模块之前设置，桌面 EXE 隔离测试还需复制到单独的可写目录。
+根目录使用 Windows PowerShell，先执行 python -m venv .venv 并在该环境安装 source/requirements.txt 中的依赖。测试使用临时目录。`YIDU_HOME` 要在导入配置模块之前设置，桌面 EXE 隔离测试还需复制到单独的可写目录。
 
 ```powershell
 .\.venv\Scripts\python -X utf8 -m unittest discover -s tests -v
