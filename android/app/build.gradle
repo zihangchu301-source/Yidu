@@ -25,9 +25,10 @@ def syncTemplates = tasks.register("syncWebTemplates", Sync) {
 def syncPython = tasks.register("syncPythonSources", Sync) {
     from("${rootProject.projectDir}/../source") {
         include "*.py"
+        exclude "make_icon.py", "main.py"
     }
     from("${rootProject.projectDir}/../python_shims") {
-        include "*.py", "openai/**"
+        include "*.py", "openai/*.py"
     }
     into "${projectDir}/src/main/python"
 }

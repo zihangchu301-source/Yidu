@@ -34,6 +34,8 @@ from __future__ import annotations
 import os
 from typing import List, Optional, Set
 
+from chapters import get_chapter_html  # 兼容原有调用方
+
 import ebooklib
 from bs4 import BeautifulSoup, Comment, NavigableString
 from ebooklib import epub
@@ -338,6 +340,9 @@ def parse_epub(epub_path: str, book_hash: str) -> dict:
 
         chapters.append({"index": chapter_index, "title": chapter_title, "html": html})
 
+    if not chapters:
+        raise ValueError("未找到可阅读的章节。")
+
     return {
         "title": title,
         "author": author,
@@ -346,17 +351,6 @@ def parse_epub(epub_path: str, book_hash: str) -> dict:
         "chapters": chapters,
         "segments": segments,
     }
-
-
-def get_chapter_html(book_dir: str, chapter_index: int) -> Optional[str]:
-    """
-    读取某章已保存的 HTML（导入时由 server 落盘为 ch_<index>.html）。
-    """
-    path = os.path.join(book_dir, f"ch_{chapter_index}.html")
-    if not os.path.isfile(path):
-        return None
-    with open(path, "r", encoding="utf-8") as f:
-        return f.read()
 
 
 def _meta_first(book: epub.EpubBook, name: str) -> Optional[str]:

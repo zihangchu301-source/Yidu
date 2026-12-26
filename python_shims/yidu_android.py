@@ -20,9 +20,7 @@ static / templates 由 Java 侧从 APK assets 解压到 YIDU_HOME，
 from __future__ import annotations
 
 import os
-import socket
 import threading
-import time
 
 DEFAULT_PORT = 8720
 
@@ -160,49 +158,39 @@ def _prepare_home(home: str) -> None:
             )
 
 
-def _free_port(preferred: int) -> int:
-    """优先用 preferred，被占了就往后找。"""
-    for port in range(preferred, preferred + 20):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                sock.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-            return port
-    return preferred
+_lock = threading.Lock()
+_service = None
 
 
 def start(home: str) -> int:
-    """启动本地服务，返回实际监听端口。"""
+    """同一进程只启动一次，直接绑定端口，避免先探测再监听。"""
+    global _service
     home = os.path.abspath(home)
-    os.environ["YIDU_HOME"] = home
-    _prepare_home(home)
+    with _lock:
+        if _service is not None:
+            active_home, server, worker = _service
+            if active_home != home:
+                raise RuntimeError("本地服务已使用其他数据目录")
+            if worker.is_alive():
+                return server.server_port
+            server.server_close()
+            _service = None
 
-    from config import load_config
-    from server import create_app
+        os.environ["YIDU_HOME"] = home
+        _prepare_home(home)
+        from app import _bind_server
+        from config import load_config
+        from server import create_app
 
-    cfg = load_config(os.path.join(home, "config.ini"))
-    port = _free_port(DEFAULT_PORT)
-
-    app = create_app(
-        cfg,
-        static_folder=os.path.join(home, "static"),
-        template_folder=os.path.join(home, "templates"),
-    )
-
-    def _serve() -> None:
-        app.run(host="127.0.0.1", port=port, threaded=True,
-                debug=False, use_reloader=False)
-
-    threading.Thread(target=_serve, name="yidu-flask", daemon=True).start()
-
-    # 等端口真的能连上再交还给 Java，避免 WebView 打开空白页
-    deadline = time.time() + 20
-    while time.time() < deadline:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(0.3)
-            if sock.connect_ex(("127.0.0.1", port)) == 0:
-                return port
-        time.sleep(0.15)
-    return port
+        cfg = load_config(os.path.join(home, "config.ini"))
+        app = create_app(cfg, static_folder=os.path.join(home, "static"),
+                         template_folder=os.path.join(home, "templates"))
+        server = _bind_server(app, "127.0.0.1", DEFAULT_PORT)
+        worker = threading.Thread(target=server.serve_forever, name="yidu-flask", daemon=True)
+        try:
+            worker.start()
+        except Exception:
+            server.server_close()
+            raise
+        _service = (home, server, worker)
+        return server.server_port

@@ -17,6 +17,7 @@ import configparser
 import os
 import re
 import sys
+import tempfile
 from dataclasses import dataclass
 
 # ---- 基准目录 ----
@@ -41,6 +42,9 @@ DEFAULT_CONFIG_PATH = os.path.join(_BASE_DIR, "config.ini")
 
 # 用户忘记修改配置时的占位符
 _PLACEHOLDER_API_KEYS = {"", "sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}
+
+
+IDLE_MINUTES = (0, 1, 5, 15, 30)
 
 
 class ConfigError(Exception):
@@ -99,6 +103,7 @@ class Config:
     state_dir: str         # 数据库目录
     books_dir: str         # 书库目录（存放导入的 epub 及其资源）
     config_path: str = ""  # config.ini 实际路径（设置面板回写用）
+    idle_minutes: int = 0
 
     @property
     def db_path(self) -> str:
@@ -106,137 +111,62 @@ class Config:
         return os.path.join(self.state_dir, "reader.db")
 
 
-def save_theme(path: str, theme: str) -> None:
-    """
-    把用户选择的主题写回 config.ini 的 [ui] default_theme。
-
-    为什么要写回文件：桌面版用的是 pywebview 的独立 WebView2 配置目录，
-    如果只记 localStorage，重装 / 清理缓存 / 换配置目录后主题就丢了；
-    写在 config.ini 里还能让页面首屏直接按深色渲染，不会先白一下再变黑。
-
-    同样采用“按行替换”，保留文件里的中文注释。
-    """
-    theme = "dark" if str(theme).strip().lower() == "dark" else "light"
-
-    with open(path, "r", encoding="utf-8-sig") as f:
-        lines = f.readlines()
-
-    pattern = re.compile(r"^([ \t]*default_theme[ \t]*=[ \t]*)(.*)$")
-    ui_start = None
-    ui_end = len(lines)
-    found = False
-
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            if ui_start is not None and ui_end == len(lines):
-                ui_end = i
-            if stripped == "[ui]":
-                ui_start = i
-                ui_end = len(lines)
-            continue
-        if ui_start is not None and pattern.match(line):
-            lines[i] = pattern.sub(lambda m: m.group(1) + theme, line)
-            found = True
-            break
-
-    if not found:
-        if ui_start is None:
-            # 没有 [ui] 段：在文件末尾补一段
-            if lines and not lines[-1].endswith("\n"):
-                lines[-1] += "\n"
-            lines.extend(["\n[ui]\n", f"default_theme = {theme}\n"])
-        else:
-            # 有 [ui] 段但没有这一项：插在该段末尾
-            lines.insert(ui_end, f"default_theme = {theme}\n")
-
-    with open(path, "w", encoding="utf-8") as f:
-        f.writelines(lines)
+def _write_atomic(path, text):
+    """同目录临时文件提交。写失败时原配置保持可读。"""
+    folder = os.path.dirname(os.path.abspath(path))
+    tmp = tempfile.NamedTemporaryFile(dir=folder, mode="w", encoding="utf-8", delete=False)
+    try:
+        with tmp:
+            tmp.write(text)
+        os.replace(tmp.name, path)
+    finally:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
 
 
-def save_api_settings(path: str, api_key: str, base_url: str, model: str) -> None:
-    """
-    把 [api] 段落里的 api_key / base_url / model 写回 config.ini。
-
-    为什么不用 configparser 写回：configparser 会把文件里的**中文注释全部丢掉**，
-    而 config.ini 里的注释对用户（和下一个 AI）很重要。所以这里用"按行替换"的方式，
-    只改这三行的值，其余内容（注释、其它段落）原样保留。
-
-    :raises OSError: 文件不可写
-    """
-    with open(path, "r", encoding="utf-8-sig") as f:
-        lines = f.readlines()
-
-    def _replace_in_api_section(key: str, value: str) -> bool:
-        """在 [api] 段落里把 `key = ...` 这一行的值换掉；成功返回 True。"""
-        in_api = False
-        pattern = re.compile(r"^([ \t]*" + re.escape(key) + r"[ \t]*=[ \t]*)(.*)$")
+def _save_sections(path, sections):
+    """补齐缺失项，同时保留未知段、注释和键的对齐。多个配置段一次提交。"""
+    with open(path, encoding="utf-8-sig") as fh:
+        lines = fh.read().splitlines()
+    for section, changes in sections.items():
+        pending = dict(changes)
+        if any("\n" in v or "\r" in v or "\0" in v for v in pending.values()):
+            raise ConfigError("配置值不能包含换行或空字符。")
+        active = False
+        pos = len(lines)
         for i, line in enumerate(lines):
-            stripped = line.strip()
-            if stripped.startswith("[") and stripped.endswith("]"):
-                in_api = stripped == "[api]"
-                continue
-            if in_api and pattern.match(line):
-                lines[i] = pattern.sub(lambda m: m.group(1) + value, line)
-                return True
-        return False
+            header = re.match(r"^\s*\[([^]]+)\]", line)
+            if header:
+                if active:
+                    pos = i
+                    break
+                active = header[1] == section
+            elif active:
+                key = re.match(r"^\s*([^:=\s;#]+)\s*[:=]\s*", line)
+                if key and key[1] in pending:
+                    lines[i] = key[0] + pending.pop(key[1])
+        if not active:
+            lines.extend(["", f"[{section}]"])
+            pos = len(lines)
+        lines[pos:pos] = [f"{key} = {value}" for key, value in pending.items()]
+    _write_atomic(path, "\n".join(lines) + "\n")
 
-    found_any = False
-    for key, value in (("api_key", api_key), ("base_url", base_url), ("model", model)):
-        if _replace_in_api_section(key, value):
-            found_any = True
 
-    # 极端情况：config.ini 里没有 [api] 段或没有这些键 → 补一段到文件末尾
-    if not found_any:
-        lines.append("\n[api]\n")
-        lines.append(f"api_key = {api_key}\n")
-        lines.append(f"base_url = {base_url}\n")
-        lines.append(f"model = {model}\n")
+def save_theme(path: str, theme: str) -> None:
+    _save_sections(path, {"ui": {"default_theme": "dark" if theme == "dark" else "light"}})
 
-    with open(path, "w", encoding="utf-8") as f:
-        f.writelines(lines)
+
+def save_api_settings(path, api_key, base_url, model, lookup=None, idle_minutes=None):
+    sections = {"api": dict(api_key=api_key, base_url=base_url, model=model)}
+    if idle_minutes is not None:
+        sections["api"]["idle_minutes"] = str(idle_minutes)
+    if lookup is not None:
+        sections["lookup"] = lookup
+    _save_sections(path, sections)
 
 
 def save_cloud_settings(path: str, url: str, anon_key: str) -> None:
-    """
-    把 [cloud] 段的 supabase_url / supabase_anon_key 写回 config.ini。
-
-    为什么要这个：安卓版的 config.ini 在应用私有目录里，用户根本摸不到，
-    只能在 App 里填。写法和 save_api_settings 一样用"按行替换"，
-    保住文件里的中文注释，只改这两行。
-
-    :raises OSError: 文件不可写
-    """
-    ensure_cloud_section(path)
-
-    with open(path, "r", encoding="utf-8-sig") as f:
-        lines = f.readlines()
-
-    def _replace(key: str, value: str) -> bool:
-        in_cloud = False
-        pattern = re.compile(r"^([ \t]*" + re.escape(key) + r"[ \t]*=[ \t]*)(.*)$")
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            if stripped.startswith("[") and stripped.endswith("]"):
-                in_cloud = stripped == "[cloud]"
-                continue
-            if in_cloud and pattern.match(line):
-                lines[i] = pattern.sub(lambda m: m.group(1) + value, line)
-                return True
-        return False
-
-    changed = False
-    for key, value in (("supabase_url", url), ("supabase_anon_key", anon_key)):
-        if _replace(key, value):
-            changed = True
-    if not changed:
-        lines.append("\n[cloud]\n")
-        lines.append(f"supabase_url = {url}\n")
-        lines.append(f"supabase_anon_key = {anon_key}\n")
-        lines.append("sync_enabled = true\n")
-
-    with open(path, "w", encoding="utf-8") as f:
-        f.writelines(lines)
+    _save_sections(path, {"cloud": dict(supabase_url=url, supabase_anon_key=anon_key)})
 
 
 # ----------------------------------------------------------------------
@@ -275,72 +205,6 @@ model      = deepseek-chat
 """
 
 
-def ensure_lookup_section(path: str) -> None:
-    """老 config.ini 没有 [lookup] 段时补一段（缺了只会退回“跟随翻译引擎”，不影响启动）。"""
-    try:
-        with open(path, "r", encoding="utf-8-sig") as fh:
-            text = fh.read()
-        if "[lookup]" in text:
-            return
-        with open(path, "a", encoding="utf-8") as fh:
-            if not text.endswith("\n"):
-                fh.write("\n")
-            fh.write(_LOOKUP_SECTION_TEMPLATE)
-    except OSError:
-        pass
-
-
-def save_lookup_settings(path: str, engine: str, api_key: str,
-                         base_url: str, model: str) -> None:
-    """
-    把查词引擎写回 config.ini 的 [lookup] 段（按行替换，保留中文注释）。
-
-    和 save_api_settings 一个套路：configparser 写回会丢掉全部注释，
-    所以只改这几行的值。缺段时补一段新的。
-    """
-    ensure_lookup_section(path)
-
-    with open(path, "r", encoding="utf-8-sig") as f:
-        lines = f.readlines()
-
-    def _replace(key: str, value: str) -> bool:
-        in_sec = False
-        pattern = re.compile(r"^([ \t]*" + re.escape(key) + r"[ \t]*=[ \t]*)(.*)$")
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            if stripped.startswith("[") and stripped.endswith("]"):
-                in_sec = stripped == "[lookup]"
-                continue
-            if in_sec and pattern.match(line):
-                lines[i] = pattern.sub(lambda m: m.group(1) + value, line)
-                return True
-        return False
-
-    pairs = (("engine", engine), ("api_key", api_key),
-             ("base_url", base_url), ("model", model))
-    # 注意：不能用 any(...) —— any 会在第一个 True 处短路，
-    # 结果只有第一行（engine）被写进去，后面的 key/url/model 全丢。
-    changed = False
-    for k, v in pairs:
-        if _replace(k, v):
-            changed = True
-    if not changed:
-        # [lookup] 段存在但一个键都没有 —— 补在段尾
-        insert_at = len(lines)
-        in_sec = False
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            if stripped.startswith("[") and stripped.endswith("]"):
-                if in_sec:
-                    insert_at = i
-                    break
-                in_sec = stripped == "[lookup]"
-        lines[insert_at:insert_at] = [f"{k} = {v}\n" for k, v in pairs]
-
-    with open(path, "w", encoding="utf-8") as f:
-        f.writelines(lines)
-
-
 _VISION_SECTION_TEMPLATE = """
 [vision]
 ; ---- 图片翻译（图表里的英文 → 中文小字）用哪个视觉模型 ----
@@ -350,21 +214,6 @@ model      = deepseek-v4-flash-vision-exp
 api_key    =
 base_url   =
 """
-
-
-def ensure_vision_section(path: str) -> None:
-    """老 config.ini 没有 [vision] 段时补一段（缺了只会用默认值，不影响启动）。"""
-    try:
-        with open(path, "r", encoding="utf-8-sig") as fh:
-            text = fh.read()
-        if "[vision]" in text:
-            return
-        with open(path, "a", encoding="utf-8") as fh:
-            if not text.endswith("\n"):
-                fh.write("\n")
-            fh.write(_VISION_SECTION_TEMPLATE)
-    except OSError:
-        pass
 
 
 _CLOUD_SECTION_TEMPLATE = """
@@ -377,27 +226,6 @@ supabase_url      =
 supabase_anon_key =
 sync_enabled      = true
 """
-
-
-def ensure_cloud_section(path: str) -> None:
-    """
-    老版本的 config.ini 里没有 [cloud] 段 —— 直接补一段空白的上去。
-
-    为什么要动文件：不然用户想开同步，打开配置却找不到可以填的地方，
-    只能靠文档描述"请手动加一段"，零基础用户会卡在这一步。
-    只在缺段时追加，已有内容一行不动；文件不可写就安静跳过。
-    """
-    try:
-        with open(path, "r", encoding="utf-8-sig") as fh:
-            text = fh.read()
-        if "[cloud]" in text:
-            return
-        with open(path, "a", encoding="utf-8") as fh:
-            if not text.endswith("\n"):
-                fh.write("\n")
-            fh.write(_CLOUD_SECTION_TEMPLATE)
-    except OSError:
-        pass
 
 
 # ----------------------------------------------------------------------
@@ -414,17 +242,33 @@ def load_config(path: str | None = None) -> Config:
     if not os.path.isfile(path):
         raise ConfigError(f"未找到配置文件：{path}\n请先填写 config.ini。")
 
-    ensure_cloud_section(path)   # 老配置自动补 [cloud] 段（缺了就用默认值，不影响启动）
-    ensure_lookup_section(path)  # 老配置自动补 [lookup] 段（查词引擎）
-    ensure_vision_section(path)  # 老配置自动补 [vision] 段（图片翻译）
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.optionxform = str
+    with open(path, encoding="utf-8-sig") as fh:
+        text = fh.read()
+    try:
+        cp.read_string(text)
+    except configparser.Error as exc:
+        raise ConfigError("配置文件格式有误，请检查重复的段落或键。") from exc
 
-    cp = configparser.ConfigParser()
-    cp.optionxform = str  # 保留键名原始大小写
-    cp.read(path, encoding="utf-8-sig")
+    # 对老版本只读一次，缺少的扩展段一次性补齐；只读目录仍允许打开。
+    extra = "".join(template for name, template in (
+        ("cloud", _CLOUD_SECTION_TEMPLATE),
+        ("lookup", _LOOKUP_SECTION_TEMPLATE),
+        ("vision", _VISION_SECTION_TEMPLATE),
+    ) if not cp.has_section(name))
+    if extra:
+        try:
+            _write_atomic(path, text.rstrip("\n") + "\n" + extra)
+            cp.read_string(extra)
+        except OSError:
+            pass
 
     if not cp.has_section("api"):
         raise ConfigError("config.ini 缺少 [api] 段落。")
 
+    idle_setting = _get(cp, "api", "idle_minutes", "0")
+    idle_minutes = next((n for n in IDLE_MINUTES if str(n) == idle_setting), 0)
     api_key = _get(cp, "api", "api_key", "")
     base_url = _get(cp, "api", "base_url", "")
     model = _get(cp, "api", "model", "")
@@ -498,6 +342,8 @@ def load_config(path: str | None = None) -> Config:
         # [ui]
         default_font_size=_get(cp, "ui", "default_font_size", 19, int),
         default_theme=theme,
+        idle_minutes=idle_minutes,
+
         # [cloud] 云端账号 / 同步（不填就只做本地阅读，不影响任何现有功能）
         supabase_url=_get(cp, "cloud", "supabase_url", "").rstrip("/"),
         supabase_anon_key=_get(cp, "cloud", "supabase_anon_key", ""),

@@ -25,16 +25,10 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, Dict, List, Optional
 
-import openai
-from openai import OpenAI
-from tenacity import (
-    retry,
-    retry_if_exception_type,
-    stop_after_attempt,
-    wait_exponential,
-)
+from copy import copy
+from weakref import finalize
 
-from state_manager import STATUS_DONE, STATUS_FAILED, hash_text
+from state_manager import STATUS_DONE, STATUS_FAILED, dictionary_key, hash_text
 
 
 # ======================================================================
@@ -120,6 +114,7 @@ SYSTEM_SUMMARY = (
 def _classify_error(exc: Exception) -> Exception:
     """把底层异常翻译成“可重试 / 不可重试”，并给出中文原因。"""
     # 鉴权 / 权限：Key 错了或没权限
+    import openai
     if isinstance(exc, openai.AuthenticationError):
         return FatalAPIError("API Key 无效或已失效，请检查 config.ini 的 api_key。")
     if isinstance(exc, openai.PermissionDeniedError):
@@ -157,6 +152,9 @@ def test_connection(api_key: str, base_url: str, model: str, timeout: int = 30) 
     供「设置」面板里的「测试连接」按钮调用。成功返回一句提示文字；
     失败则抛出 FatalAPIError / RetryableAPIError（错误信息已是中文，可直接提示用户）。
     """
+    from openai import OpenAI
+    from local_llm import wait_for_endpoint
+    wait_for_endpoint(base_url)
     client = OpenAI(api_key=api_key, base_url=base_url, timeout=timeout)
     try:
         client.chat.completions.create(
@@ -165,7 +163,36 @@ def test_connection(api_key: str, base_url: str, model: str, timeout: int = 30) 
         )
     except Exception as exc:  # 交给统一的错误分类器翻译成中文
         raise _classify_error(exc)
+    finally:
+        _close_client(client)
     return "连接成功"
+
+
+def _close_client(client):
+    close = getattr(client, "close", None)  # Android 兼容层无持久连接
+    if close:
+        close()
+
+
+class _Endpoint:
+    """仅首次实际请求时创建连接池，同配置的翻译、查词和图片共享连接。"""
+
+    def __init__(self, key, base, timeout):
+        self._args = dict(api_key=key, base_url=base, timeout=timeout)
+        self._lock = threading.Lock()
+        self._client = None
+
+    @property
+    def chat(self):
+        with self._lock:
+            if self._client is None:
+                from openai import OpenAI
+                from local_llm import wait_for_endpoint
+                wait_for_endpoint(self._args["base_url"])
+                self._client = OpenAI(**self._args)
+                # 设置被替换后，等正在使用旧配置的任务释放引用再关池。
+                finalize(self, _close_client, self._client)
+            return self._client.chat
 
 
 def _extract_json(text: str) -> dict:
@@ -211,126 +238,61 @@ def _make_batches(segments: List[dict], max_chars: int) -> List[List[dict]]:
 # ======================================================================
 # 翻译器
 # ======================================================================
+def _is_mt(base, model):
+    return ("127.0.0.1" in base.lower() or "localhost" in base.lower()
+            or "[::1]" in base or "hy-mt" in model.lower() or "hunyuan-mt" in model.lower())
+
+
 class Translator:
     """封装大模型调用；构造后即可用于全文翻译与点词翻译。"""
 
     def __init__(self, cfg, store):
-        self.cfg = cfg
+        self.cfg = copy(cfg)
         self.store = store
-        # 本地模型（127.0.0.1）必须绕开系统代理：
-        # 开着 Clash 之类的代理时，HTTP_PROXY 会把 localhost 的请求也转走，
-        # llama.cpp 收到的是被改写过的请求，直接回 404 File Not Found。
-        client_kwargs = {}
-        if self.is_mt_model:
-            try:
-                import httpx
-                client_kwargs["http_client"] = httpx.Client(
-                    trust_env=False, timeout=cfg.request_timeout)
-            except Exception:
-                pass
-        self.client = OpenAI(
-            api_key=cfg.api_key or "local",
-            base_url=cfg.base_url,
-            timeout=cfg.request_timeout,
-            **client_kwargs,
-        )
-        # 动态构建“带退避重试”的聊天函数（重试次数来自配置）
-        self._chat = retry(
-            stop=stop_after_attempt(cfg.max_retries),
-            wait=wait_exponential(multiplier=cfg.retry_wait_base,
-                                  min=cfg.retry_wait_base, max=60),
-            retry=retry_if_exception_type(RetryableAPIError),
-            reraise=True,
-        )(self._raw_chat)
+        endpoints = {}
 
-        # ---- 查词（词典）专用的第二个客户端 ----
-        # 全文翻译可以用本地小模型（快、免费），但本地翻译模型只会给一句译文，
-        # 没有音标/词性/例句。所以查词单独配一套云端引擎：翻译走本地、查词走云端。
-        self.dict_client = None
+        def endpoint(key, base):
+            pair = (key, base.rstrip("/"))
+            if pair not in endpoints:
+                endpoints[pair] = _Endpoint(*pair, cfg.request_timeout)
+            return endpoints[pair]
+
+        self.client = endpoint(cfg.api_key or "local", cfg.base_url)
+        self.dict_client = self.vision_client = None
         self.dict_model = ""
         self.dict_is_mt = False
-        self._init_lookup_client(cfg)
+        if getattr(cfg, "lookup_engine", "same") == "cloud":
+            base, key, model = cfg.lookup_base_url, cfg.lookup_api_key, cfg.lookup_model
+            if base and key and model:
+                client = endpoint(key, base)
+                if client is not self.client or model != cfg.model:
+                    self.dict_client, self.dict_model = client, model
+                    self.dict_is_mt = _is_mt(base, model)
 
-        # ---- 图片翻译专用的视觉客户端 ----
-        # 凭据复用查词那套云端配置（config 里 [vision] 已做好回退），
-        # 只是模型名换成能看图的视觉模型；正文翻译的本地模型完全不受影响。
-        self.vision_client = None
-        self.vision_model = (getattr(cfg, "vision_model", "")
-                             or "deepseek-v4-flash-vision-exp")
-        self._init_vision_client(cfg)
-        self._vision_chat = retry(
-            stop=stop_after_attempt(cfg.max_retries),
-            wait=wait_exponential(multiplier=cfg.retry_wait_base,
-                                  min=cfg.retry_wait_base, max=60),
+        self.vision_model = getattr(cfg, "vision_model", "") or "deepseek-v4-flash-vision-exp"
+        key = getattr(cfg, "vision_api_key", "")
+        base = getattr(cfg, "vision_base_url", "")
+        if key and base and not _is_mt(base, ""):
+            self.vision_client = endpoint(key, base)
+
+    def _retry(self, call, *args, **kwargs):
+        from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait_exponential
+        delay = self.cfg.retry_wait_base
+        return Retrying(
+            stop=stop_after_attempt(self.cfg.max_retries),
+            wait=wait_exponential(multiplier=delay, min=delay, max=60),
             retry=retry_if_exception_type(RetryableAPIError),
             reraise=True,
-        )(self._raw_vision_chat)
-        self._dict_chat = retry(
-            stop=stop_after_attempt(cfg.max_retries),
-            wait=wait_exponential(multiplier=cfg.retry_wait_base,
-                                  min=cfg.retry_wait_base, max=60),
-            retry=retry_if_exception_type(RetryableAPIError),
-            reraise=True,
-        )(self._raw_dict_chat)
+        )(call, *args, **kwargs)
 
-    # ------------------------------------------------------------------
-    # 查词引擎：独立于翻译引擎
-    # ------------------------------------------------------------------
-    def _init_lookup_client(self, cfg) -> None:
-        """按 [lookup] 配置建词典客户端；配置不全就保持 None（退回跟随翻译引擎）。"""
-        engine = (getattr(cfg, "lookup_engine", "same") or "same").lower()
-        if engine != "cloud":
-            return
-        key = (getattr(cfg, "lookup_api_key", "") or "").strip()
-        base = (getattr(cfg, "lookup_base_url", "") or "").strip().rstrip("/")
-        model = (getattr(cfg, "lookup_model", "") or "").strip()
-        if not (key and base and model):
-            return
-        # 和翻译引擎是同一套（地址+模型都相同）→ 不必再造一个客户端
-        if base == (cfg.base_url or "").rstrip("/") and model == cfg.model:
-            return
+    def _chat(self, *args, **kwargs):
+        return self._retry(self._raw_chat, *args, **kwargs)
 
-        kwargs = {}
-        is_local = "127.0.0.1" in base or "localhost" in base
-        if is_local:
-            try:
-                import httpx
-                kwargs["http_client"] = httpx.Client(
-                    trust_env=False, timeout=cfg.request_timeout)
-            except Exception:
-                pass
-        try:
-            self.dict_client = OpenAI(
-                api_key=key, base_url=base, timeout=cfg.request_timeout, **kwargs)
-        except Exception:
-            self.dict_client = None
-            return
-        self.dict_model = model
-        self.dict_is_mt = (
-            is_local
-            or "hy-mt" in model.lower()
-            or "hunyuan-mt" in model.lower()
-        )
+    def _vision_chat(self, *args, **kwargs):
+        return self._retry(self._raw_vision_chat, *args, **kwargs)
 
-    def _init_vision_client(self, cfg) -> None:
-        """按 [vision] 配置建视觉客户端；配置不全就保持 None（图片翻译静默跳过）。"""
-        key = (getattr(cfg, "vision_api_key", "") or "").strip()
-        base = (getattr(cfg, "vision_base_url", "") or "").strip().rstrip("/")
-        if not (key and base and self.vision_model):
-            return
-        # 本地翻译模型（llama.cpp）看不了图：地址是本机就别建，免得白发请求。
-        if "127.0.0.1" in base or "localhost" in base:
-            return
-        # 和查词是同一套地址 → 复用词典客户端，只在调用时换模型名。
-        if self.dict_client is not None and base == (
-                getattr(cfg, "lookup_base_url", "") or "").rstrip("/"):
-            self.vision_client = self.dict_client
-            return
-        try:
-            self.vision_client = OpenAI(
-                api_key=key, base_url=base, timeout=cfg.request_timeout)
-        except Exception:
-            self.vision_client = None
+    def _dict_chat(self, *args, **kwargs):
+        return self._retry(self._raw_dict_chat, *args, **kwargs)
 
     def _raw_vision_chat(self, messages: List[dict]) -> str:
         """图片翻译专用：走视觉客户端 + 视觉模型名。"""
@@ -440,10 +402,7 @@ class Translator:
     # 不碰 json_mode，也不做术语表/摘要那套结构化提示。
     @property
     def is_mt_model(self) -> bool:
-        base = (self.cfg.base_url or "").lower()
-        model = (self.cfg.model or "").lower()
-        return ("127.0.0.1" in base or "localhost" in base
-                or "hy-mt" in model or "hunyuan-mt" in model)
+        return _is_mt(self.cfg.base_url, self.cfg.model)
 
     def _mt_translate(self, text: str, glossary: Optional[dict] = None) -> str:
         """用官方推荐的一句话模板翻译一段；术语表以"参考译法"的形式塞进提示。
@@ -471,6 +430,7 @@ class Translator:
         client / model 可覆盖：查词用的词典引擎是另一个客户端，
         共用这一套错误分类与重试逻辑。
         """
+        import openai
         cli = client or self.client
         kwargs = {
             "model": model or self.cfg.model,
@@ -649,6 +609,12 @@ class Translator:
     # ------------------------------------------------------------------
     # 词典：查一个单词 / 短语的英汉释义（带本地缓存）
     # ------------------------------------------------------------------
+    @property
+    def lookup_cache_tag(self):
+        if self.dict_client is not None:
+            return "mt2" if self.dict_is_mt else "cloud"
+        return "mt" if self.is_mt_model else "main"
+
     def lookup_word(self, text: str) -> dict:
         """
         查词典：返回结构化词条 {"word", "phonetic", "entries":[{pos, meaning}], "example", "example_zh"}。
@@ -667,13 +633,13 @@ class Translator:
         # ① 有独立词典引擎：默认云端，结构化输出
         if self.dict_client is not None:
             if self.dict_is_mt:
-                return self._lookup_plain(text, self._mt_translate_via_dict, "mt2")
-            return self._lookup_structured(text, self._dict_chat, "cloud")
+                return self._lookup_plain(text, self._mt_translate_via_dict)
+            return self._lookup_structured(text, self._dict_chat)
 
         # ② 没有独立词典引擎：跟随翻译引擎（老行为）
         if self.is_mt_model:
-            return self._lookup_plain(text, self._mt_translate, "mt")
-        return self._lookup_structured(text, self._chat, "main")
+            return self._lookup_plain(text, self._mt_translate)
+        return self._lookup_structured(text, self._chat)
 
     def _mt_translate_via_dict(self, text: str) -> str:
         """把词典客户端当成纯翻译模型用（[lookup] 被指到本地模型时才会走到）。"""
@@ -681,9 +647,9 @@ class Translator:
                   f"explanation.\n\n{text}")
         return self._dict_chat([{"role": "user", "content": prompt}]).strip()
 
-    def _lookup_plain(self, text: str, translate_fn, tag: str) -> dict:
+    def _lookup_plain(self, text: str, translate_fn) -> dict:
         """纯翻译模型只能给译文：词性、音标留空。"""
-        cache_key = hash_text(f"dict|{tag}|{text.lower()}")
+        cache_key = dictionary_key(text, self.lookup_cache_tag)
         cached = self.store.get_phrase(cache_key)
         if cached:
             try:
@@ -703,9 +669,9 @@ class Translator:
             self.store.set_phrase(cache_key, text, json.dumps(entry, ensure_ascii=False))
         return entry
 
-    def _lookup_structured(self, text: str, chat_fn, tag: str) -> dict:
+    def _lookup_structured(self, text: str, chat_fn) -> dict:
         """通用大模型当词典：要求返回 JSON 词条（音标/词性/释义/例句）。"""
-        cache_key = hash_text(f"dict|{tag}|{text.lower()}")
+        cache_key = dictionary_key(text, self.lookup_cache_tag)
         cached = self.store.get_phrase(cache_key)
         if cached:
             try:
@@ -762,7 +728,7 @@ class Translator:
     # ------------------------------------------------------------------
     # 内部：确保术语表存在（没有则按全书抽样生成一次并写入 meta）
     # ------------------------------------------------------------------
-    def _ensure_glossary(self, book_hash: str, all_segments: List[dict]) -> dict:
+    def _ensure_glossary(self, book_hash: str, all_segments: Optional[List[dict]]) -> dict:
         """
         取本书术语表；不存在时生成一次并落库，保证“全文翻译”与“按章翻译”口径一致。
 
@@ -771,7 +737,8 @@ class Translator:
         """
         glossary = self.store.get_glossary(book_hash)
         if glossary is None:
-            glossary = self.generate_glossary(all_segments)
+            glossary = {} if self.is_mt_model else self.generate_glossary(
+                all_segments if all_segments is not None else self.store.translation_sources(book_hash))
             self.store.set_glossary(book_hash, glossary)
         return glossary
 
@@ -819,6 +786,8 @@ class Translator:
                 ]
 
                 for fut in as_completed(futures):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return done_count, failed_count, True
                     results = fut.result()  # FatalAPIError 会在此抛出并终止
                     self.store.save_results_bulk(book_hash, results)  # 每批立刻落库
                     for r in results:
@@ -830,7 +799,7 @@ class Translator:
                     progress_cb(done_count, failed_count, total)
 
                 # ---- 每隔若干批更新一次前文摘要（仅整本书顺序翻译需要）----
-                if update_summary:
+                if update_summary and not (cancel_event and cancel_event.is_set()):
                     batches_since_summary += len(chunk)
                     if batches_since_summary >= self.cfg.summary_window:
                         try:
@@ -859,13 +828,19 @@ class Translator:
         :param progress_cb: progress_cb(已完成数, 失败数, 总需翻译数)
         :return: {"total", "done", "failed", "cancelled"}
         """
-        segments = self.store.get_segments(book_hash)
-        done_map = self.store.get_done_map(book_hash)
+        if cancel_event.is_set():
+            stats = self.store.stats(book_hash)
+            return dict(total=stats["total"], done=stats["done"], failed=stats["failed"], cancelled=True)
+        segments = self.store.translation_sources(book_hash)
 
         # 待翻译 = 有内容 且 尚未完成
-        translatable = [s for s in segments if s["source"].strip()]
-        pending = [s for s in translatable if s["seg_index"] not in done_map]
-        total = len(translatable)
+        pending = []
+        total = 0
+        for segment in segments:
+            if segment["source"].strip():
+                total += 1
+                if segment["status"] != STATUS_DONE:
+                    pending.append(segment)
         done_count = total - len(pending)
 
         if not pending:
@@ -874,6 +849,7 @@ class Translator:
 
         # ---- 术语表（已有就不重复生成）；前文摘要 ----
         glossary = self._ensure_glossary(book_hash, segments)
+        del segments
         summary = self.store.get_summary(book_hash)
 
         done_count, failed_count, cancelled = self._translate_segments(
@@ -907,21 +883,18 @@ class Translator:
 
         :return: {"total", "done", "failed", "cancelled"}
         """
-        segments = self.store.get_segments(book_hash)
         chapter_segments = [
-            s for s in segments
-            if s["chapter_index"] == chapter_index and s["source"].strip()
+            s for s in self.store.chapter_sources(book_hash, chapter_index) if s["source"].strip()
         ]
         total = len(chapter_segments)
         if not chapter_segments:
             return {"total": 0, "done": 0, "failed": 0, "cancelled": False}
 
-        done_map = self.store.get_done_map(book_hash)
-        pending = [s for s in chapter_segments if s["seg_index"] not in done_map]
+        pending = [s for s in chapter_segments if s["status"] != STATUS_DONE]
         if not pending:
             return {"total": total, "done": 0, "failed": 0, "cancelled": False}
 
-        glossary = self._ensure_glossary(book_hash, segments)
+        glossary = self._ensure_glossary(book_hash, None)
         summary = self.store.get_summary(book_hash)
 
         done_count, failed_count, cancelled = self._translate_segments(

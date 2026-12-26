@@ -56,7 +56,11 @@ public class MainActivity extends Activity {
     /** 包住 WebView 的根容器：颜色跟页面主题一致，任何缝隙都只会露出页面色，不会露黑。 */
     private View rootContainer;
     private ValueCallback<Uri[]> pendingFileCallback;
-    private int port = 8720;
+    // Python 和回环服务归进程所有，Activity 重建只需重建 WebView。
+    private static final java.util.concurrent.ExecutorService STARTUP =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private static boolean assetsReady; // 只在 STARTUP 线程读写
+    private final Runnable hideBars = this::hideSystemBars;
     private DownloadManager downloadManager;
     private BroadcastReceiver downloadReceiver;
     private long updateDownloadId = -1L;
@@ -75,43 +79,35 @@ public class MainActivity extends Activity {
         chromeDark = readDarkTheme();
         applyChromeColor(chromeDark);
 
-        File home = getFilesDir();
-        try {
-            copyAssetDir("static", new File(home, "static"));
-            copyAssetDir("templates", new File(home, "templates"));
-        } catch (IOException e) {
-            showFatal("解压界面资源失败", e);
-            return;
-        }
-        // 版本文件由 Gradle 构建时生成。新包若缺这个文件，**不要删旧文件** ——
-        // 删了会让后端以为"本地是 0 版"，每次都提示有新版本，用户就会反复下载、
-        // 反复被安装器告知"已安装相同版本"（用户反馈的"要装两次"就是这个）。
-        File versionTarget = new File(home, "version.json");
-        try {
-            copyAssetFile("version.json", versionTarget);
-        } catch (IOException ignored) {
-            // 保留上一次的版本文件
-        }
-        // 再用系统里真实的已安装版本覆盖一次：这是最权威的"当前版本"，
-        // 从老版本升级上来（assets 里没有 version.json）也不会再误报有更新。
-        syncInstalledVersion(versionTarget);
-        // 先把以前攒下的历史安装包清掉（跳过"下载完还没装"的那一份）。
-        // 补装（下载完没装完就退出）统一交给 onResume，那里也负责"刚授权回来"的情况。
-        purgeOldUpdateApks();
-
-        try {
-            if (!Python.isStarted()) {
-                Python.start(new AndroidPlatform(this));
+        STARTUP.execute(() -> {
+            try {
+                File home = getFilesDir();
+                if (!assetsReady) {
+                    copyAssetDir("static", new File(home, "static"));
+                    copyAssetDir("templates", new File(home, "templates"));
+                    File version = new File(home, "version.json");
+                    try { copyAssetFile("version.json", version); } catch (IOException ignored) { }
+                    syncInstalledVersion(version);
+                    assetsReady = true;
+                }
+                if (!Python.isStarted()) {
+                    Python.start(new AndroidPlatform(getApplicationContext()));
+                }
+                int port = Python.getInstance().getModule("yidu_android")
+                        .callAttr("start", home.getAbsolutePath()).toJava(Integer.class);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) openReader(port);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) showFatal("阅读器启动失败", e);
+                });
             }
-            port = Python.getInstance()
-                    .getModule("yidu_android")
-                    .callAttr("start", home.getAbsolutePath())
-                    .toJava(Integer.class);
-        } catch (Exception e) {
-            showFatal("Python 启动失败", e);
-            return;
-        }
+        });
+    }
 
+    private void openReader(int port) {
+        purgeOldUpdateApks();
         webView = new WebView(this);
         applyChromeColor(chromeDark);   // WebView 自己也刷底色，内容再短也不会露白
         WebSettings s = webView.getSettings();
@@ -140,13 +136,23 @@ public class MainActivity extends Activity {
         webView.addJavascriptInterface(new Object() {
             @JavascriptInterface
             public void downloadUpdate(String url, String version) {
-                runOnUiThread(() -> startUpdateDownload(url, version));
+                runOnUiThread(() -> { if (webView != null) startUpdateDownload(url, version); });
             }
 
             // 前端切换深/浅主题时同步状态栏与窗口底色，避免顶部出现异色条
             @JavascriptInterface
             public void setChromeDark(boolean dark) {
-                runOnUiThread(() -> applyChromeColor(dark));
+                runOnUiThread(() -> { if (webView != null) applyChromeColor(dark); });
+            }
+
+            @JavascriptInterface
+            public void setChromeColor(boolean dark, String hex) {
+                if (hex == null || !hex.matches("#[a-fA-F0-9]{6}")) {
+                    setChromeDark(dark);
+                    return;
+                }
+                int color = android.graphics.Color.parseColor(hex);
+                runOnUiThread(() -> { if (webView != null) applyChromeColor(dark, color); });
             }
         }, "YiduNative");
         webView.setWebChromeClient(new WebChromeClient() {
@@ -180,7 +186,7 @@ public class MainActivity extends Activity {
         // 就算某台 ROM 没有把 WebView 撑满，露出来的也是容器颜色（页面色），不会是黑条。
         FrameLayout root = new FrameLayout(this);
         root.setFitsSystemWindows(false);
-        root.setBackgroundColor(chromeDark ? 0xFF16181C : 0xFFF7F7F5);
+        root.setBackgroundColor(chromeDark ? 0xFF17181B : 0xFFF6F7FA);
         webView.setFitsSystemWindows(false);
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -191,7 +197,7 @@ public class MainActivity extends Activity {
         // ?android=1 让服务端给 <html> 加 is-android，前端启用触摸适配层
         webView.loadUrl("http://127.0.0.1:" + port + "/?android=1");
         // 等 WebView 完成首次布局再收一次状态栏（有的 ROM 会把刚隐藏的状态栏还回来）
-        webView.postDelayed(this::hideSystemBars, 600);
+        webView.postDelayed(hideBars, 600);
     }
 
     @Override
@@ -219,7 +225,18 @@ public class MainActivity extends Activity {
             downloadReceiver = null;
         }
         if (webView != null) {
+            if (pendingFileCallback != null) {
+                pendingFileCallback.onReceiveValue(null);
+                pendingFileCallback = null;
+            }
+            webView.removeCallbacks(hideBars);
+            webView.stopLoading();
+            webView.removeJavascriptInterface("YiduNative");
+            if (webView.getParent() instanceof ViewGroup) {
+                ((ViewGroup) webView.getParent()).removeView(webView);
+            }
             webView.destroy();
+            rootContainer = null;
             webView = null;
         }
         super.onDestroy();
@@ -394,8 +411,11 @@ public class MainActivity extends Activity {
      * 设成页面同色就不会闪一下黑条。图标明暗也一起适配（浅色底用深色图标）。
      */
     private void applyChromeColor(boolean dark) {
+        applyChromeColor(dark, dark ? 0xFF17181B : 0xFFF6F7FA);
+    }
+
+    private void applyChromeColor(boolean dark, int color) {
         chromeDark = dark;
-        int color = dark ? 0xFF16181C : 0xFFF7F7F5;
         Window w = getWindow();
         // 1) 窗口 + WebView 底色：内容不满一屏时不会露出深色窗口底（白色空块也是这个原因）
         w.setBackgroundDrawable(new ColorDrawable(color));

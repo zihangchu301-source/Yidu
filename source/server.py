@@ -48,24 +48,25 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import tempfile
 import threading
-from typing import Dict
 
-from bs4 import BeautifulSoup
 from flask import Flask, Response, jsonify, make_response, render_template, request
 
 from config import (
     DEFAULT_CONFIG_PATH,
+    IDLE_MINUTES,
     save_api_settings,
     save_cloud_settings,
-    save_lookup_settings,
+    ConfigError,
+    load_config,
     save_theme,
 )
-from epub_processor import get_chapter_html, parse_epub
+from chapters import get_chapter_html
 from state_manager import (
     Store,
     compute_book_hash,
@@ -78,22 +79,7 @@ from translator import FatalAPIError, Translator, test_connection
 from tts_engine import synthesize_english
 from cloud import AuthError, CloudError, NetworkError, SyncEngine
 
-# 正在进行的翻译任务：book_hash -> {"cancel": Event, "progress": dict}
-JOBS: Dict[str, dict] = {}
-_JOBS_LOCK = threading.Lock()
-
-# 「按章翻译」的串行锁：
-#   用户在阅读器里快速上下滚动时会滚动加载多章，若不串行化就可能同时向大模型发多个
-#   翻译请求 —— 既浪费钱又容易触发限流。用一把全局锁把“按章翻译”排队执行。
-_CHAPTER_LOCK = threading.Lock()
-
-# config.ini 的写锁：设置面板保存 / 切换主题都会改同一个文件，串行化避免写花。
 _CONFIG_LOCK = threading.Lock()
-
-# 「按词找原文位置」的缓存：老查词记录没存章节 / 段落位置时，按词在全书里搜一次。
-# 键 = (book_hash, 小写单词)；一本书通常搜一次就够，后面点同一个词直接返回。
-_LOCATE_CACHE: Dict[tuple, dict] = {}
-_LOCATE_LOCK = threading.Lock()
 
 
 # ======================================================================
@@ -138,7 +124,42 @@ def create_app(cfg, static_folder: str | None = None,
     app = Flask(__name__,
                 static_folder=static_folder,
                 template_folder=template_folder or "templates")
+    # 任务、去重和排队都属于当前书库，测试与多实例之间不能共享。
+    jobs = {}
+    jobs_lock = threading.Condition()
+    chapter_lock = threading.Lock()
+    chapter_jobs = {}
+    library_lock = threading.Lock()
+    config_path = cfg.config_path or DEFAULT_CONFIG_PATH
     app.config["CFG"] = cfg
+
+    @app.before_request
+    def validate_request():
+        key = (request.view_args or {}).get("book_hash")
+        if key is not None and not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+            return jsonify(error="无效的书籍标识。"), 400
+        if any(type(v) is int and not 0 <= v < 2**63 for v in (request.view_args or {}).values()):
+            return jsonify(error="位置超出范围。"), 400
+        if request.is_json and request.get_data():
+            body = request.get_json(silent=True)
+            if not isinstance(body, dict):
+                return jsonify(error="请提供 JSON 对象。"), 400
+            for field in ("chapter_index", "seg_index"):
+                if body.get(field) is not None:
+                    try:
+                        valid = 0 <= int(body[field]) < 2**63
+                    except (TypeError, ValueError, OverflowError):
+                        valid = False
+                    if not valid:
+                        return jsonify(error="阅读位置超出范围。"), 400
+            if request.endpoint != "save_prefs" and any(
+                value is not None and not isinstance(value, str) for key, value in body.items()
+                if key in ("text", "context", "word", "src", "theme", "api_key", "base_url", "model",
+                           "lookup_engine", "lookup_api_key", "lookup_base_url", "lookup_model",
+                           "email", "password", "url", "key", "note", "book_hash", "target")
+            ):
+                return jsonify(error="请检查文本字段格式。"), 400
+
     store = Store(cfg.db_path)
     app.config["STORE"] = store
     # 老书没有语种记录：启动时补测一次（中文书阅读器不显示翻译功能）
@@ -162,6 +183,8 @@ def create_app(cfg, static_folder: str | None = None,
         resp = make_response(render_template("index.html",
                                              default_font_size=cfg.default_font_size,
                                              default_theme=cfg.default_theme,
+                                             idle_options=IDLE_MINUTES,
+                                             palette=store.get_app_kv("palette", "blue"),
                                              android=request.args.get("android") == "1",
                                              asset_version=_asset_version(app)))
         # 页面骨架（HTML）不缓存：改了 index.html 并重启服务后，
@@ -176,13 +199,9 @@ def create_app(cfg, static_folder: str | None = None,
     def list_books():
         books = store.list_books()
         anno_counts = store.counts_by_book()  # 一次查询把所有书的标注数量捞出来
+        counts = store.translation_counts()
         for b in books:
-            stats = store.stats(b["book_hash"])
-            b["progress"] = {
-                "total": stats["total"],
-                "done": stats["done"],
-                "failed": stats["failed"],
-            }
+            b["progress"] = counts.get(b["book_hash"], {"total": 0, "done": 0, "failed": 0})
             b["cover_url"] = (
                 f"/static/books/{b['book_hash']}/{b['cover']}" if b.get("cover") else None
             )
@@ -209,64 +228,8 @@ def create_app(cfg, static_folder: str | None = None,
             book_hash = compute_book_hash(tmp_path)
             book_dir = os.path.join(cfg.books_dir, book_hash)
 
-            # 已经导入过、而且正文文件确实在本机：直接返回（保证幂等）
-            existing = store.get_book(book_hash)
-            has_content = os.path.isfile(os.path.join(book_dir, "titles.json"))
-            if existing and has_content:
-                return jsonify({"book_hash": book_hash, "title": existing["title"],
-                                "already_exists": True})
-
-            # 走到这里有两种情况：
-            #   1) 全新导入
-            #   2) 书目记录是云端同步过来的（另一台设备导过），但 epub 正文没跟过来 ——
-            #      这时必须把文件补齐，否则「说导过了又打不开」。
-            #      注意：不覆盖旧的笔记 / 进度 / 阅读时长。
-            data = parse_epub(tmp_path, book_hash)
-
-            # ---- 落盘：章节、目录标题、图片、封面 ----
-            os.makedirs(os.path.join(book_dir, "assets"), exist_ok=True)
-            titles = {}
-            for ch in data["chapters"]:
-                with open(os.path.join(book_dir, f"ch_{ch['index']}.html"), "w",
-                          encoding="utf-8") as f:
-                    f.write(ch["html"])
-                titles[str(ch["index"])] = ch["title"]
-            # 目录标题单独存一份 JSON，阅读器打开目录时直接读取
-            with open(os.path.join(book_dir, "titles.json"), "w", encoding="utf-8") as f:
-                json.dump(titles, f, ensure_ascii=False)
-            for img in data["images"]:
-                try:
-                    with open(os.path.join(book_dir, "assets", img["name"]), "wb") as f:
-                        f.write(img["data"])
-                except Exception:
-                    continue
-            cover_name = None
-            if data["cover"]:
-                cover_name = data["cover"]["name"]
-                try:
-                    with open(os.path.join(book_dir, cover_name), "wb") as f:
-                        f.write(data["cover"]["data"])
-                except Exception:
-                    cover_name = None
-
-            # ---- 登记数据库 ----
-            # 语种：抽前 60 段正文判断中英文（中文书阅读器里不显示翻译入口）
-            language = detect_language([s["text"] for s in data["segments"][:60]])
-            if existing:
-                # 云端同步过来的书目记录：只补封面（原来没有才补）和正文分段，
-                # 不动 added_at、笔记、进度、阅读时长。
-                if not existing.get("cover") and cover_name:
-                    store.set_book_cover(book_hash, cover_name)
-            else:
-                store.add_book(book_hash, data["title"], data["author"], cover_name,
-                               len(data["chapters"]), len(data["segments"]), language)
-            # INSERT OR IGNORE：已有的翻译结果不会被冲掉
-            store.init_segments(book_hash, data["segments"])
-
-            return jsonify({"book_hash": book_hash, "title": data["title"],
-                            "chapters": len(data["chapters"]),
-                            "segments": len(data["segments"]),
-                            "repaired": bool(existing)})
+            with library_lock:
+                return register_book(book_hash, tmp_path, book_dir)
         except Exception as exc:
             return jsonify({"error": f"导入失败：{exc}"}), 500
         finally:
@@ -275,18 +238,86 @@ def create_app(cfg, static_folder: str | None = None,
             except OSError:
                 pass
 
+    def register_book(book_hash, tmp_path, book_dir):
+        # 已经导入过、而且正文文件确实在本机：直接返回（保证幂等）
+        existing = store.get_book(book_hash)
+        has_content = os.path.isfile(os.path.join(book_dir, "titles.json"))
+        if (existing and has_content and
+                all(os.path.isfile(os.path.join(book_dir, f"ch_{i}.html"))
+                    for i in range(existing["chapter_count"] or 0)) and
+                store.stats(book_hash)["total"] == existing["seg_count"]):
+            return jsonify({"book_hash": book_hash, "title": existing["title"],
+                            "already_exists": True})
+
+        # 走到这里有两种情况：
+        #   1) 全新导入
+        #   2) 书目记录是云端同步过来的（另一台设备导过），但 epub 正文没跟过来 ——
+        #      这时必须把文件补齐，否则「说导过了又打不开」。
+        #      注意：不覆盖旧的笔记 / 进度 / 阅读时长。
+        from epub_processor import parse_epub
+        try:
+            data = parse_epub(tmp_path, book_hash)
+        except Exception as exc:
+            return jsonify(error=f"无法解析 EPUB：{exc}"), 400
+
+        # ---- 落盘：章节、目录标题、图片、封面 ----
+        os.makedirs(os.path.join(book_dir, "assets"), exist_ok=True)
+        titles = {}
+        for ch in data["chapters"]:
+            with open(os.path.join(book_dir, f"ch_{ch['index']}.html"), "w",
+                      encoding="utf-8") as f:
+                f.write(ch["html"])
+            titles[str(ch["index"])] = ch["title"]
+        for img in data["images"]:
+            try:
+                with open(os.path.join(book_dir, "assets", img["name"]), "wb") as f:
+                    f.write(img["data"])
+            except Exception:
+                continue
+        cover_name = None
+        if data["cover"]:
+            cover_name = data["cover"]["name"]
+            try:
+                with open(os.path.join(book_dir, cover_name), "wb") as f:
+                    f.write(data["cover"]["data"])
+            except Exception:
+                cover_name = None
+
+        # ---- 登记数据库 ----
+        # 语种：抽前 60 段正文判断中英文（中文书阅读器里不显示翻译入口）
+        language = detect_language([s["text"] for s in data["segments"][:60]])
+        store.register_import(book_hash, data, cover_name, language)
+        # 最后才写完成标记，失败可安全重试。
+        handle, temporary = tempfile.mkstemp(dir=book_dir)
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as f:
+                json.dump(titles, f, ensure_ascii=False)
+            os.replace(temporary, os.path.join(book_dir, "titles.json"))
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+        return jsonify({"book_hash": book_hash, "title": data["title"],
+                        "chapters": len(data["chapters"]),
+                        "segments": len(data["segments"]),
+                        "repaired": bool(existing)})
+
     @app.delete("/api/books/<book_hash>")
     def delete_book(book_hash):
         # 先停掉这本书可能正在跑的全文翻译：否则删完书它还在后台继续请求 API，
         # 既白花钱，又可能把翻译结果写回一个已经不存在的书。
-        with _JOBS_LOCK:
-            job = JOBS.pop(book_hash, None)
-        if job:
-            job["cancel"].set()
-        store.delete_book(book_hash)
-        book_dir = os.path.join(cfg.books_dir, book_hash)
-        if os.path.isdir(book_dir):
-            shutil.rmtree(book_dir, ignore_errors=True)
+        with library_lock, jobs_lock:
+            if not store.get_book(book_hash):
+                return jsonify(error="书不存在。"), 404
+            job = jobs.pop(book_hash, None)
+            if job:
+                job["cancel"].set()
+            if book_hash in chapter_jobs:
+                chapter_jobs[book_hash].set()
+            store.delete_book(book_hash)
+            book_dir = os.path.join(cfg.books_dir, book_hash)
+            if os.path.isdir(book_dir):
+                shutil.rmtree(book_dir, ignore_errors=True)
         return jsonify({"ok": True})
 
     @app.post("/api/books/<book_hash>/readtime")
@@ -297,8 +328,10 @@ def create_app(cfg, static_folder: str | None = None,
         data = request.get_json(silent=True) or {}
         try:
             seconds = int(data.get("seconds", 0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             seconds = 0
+        if seconds <= 0:
+            return jsonify(error="阅读时长必须为正数。"), 400
         # 只信 1~300 秒之间的数：防止页码出错乱传大数把时长撑爆
         seconds = max(1, min(seconds, 300))
         store.add_read_seconds(book_hash, seconds)
@@ -341,19 +374,27 @@ def create_app(cfg, static_folder: str | None = None,
         book = store.get_book(book_hash)
         if not book:
             return jsonify({"error": "书不存在。"}), 404
+        return jsonify(chapter_titles(book_hash, book))
+
+    def chapter_titles(book_hash, book):
         book_dir = os.path.join(cfg.books_dir, book_hash)
         titles = {}
         titles_path = os.path.join(book_dir, "titles.json")
         if os.path.isfile(titles_path):
             with open(titles_path, "r", encoding="utf-8") as f:
-                titles = json.load(f)
+                try:
+                    parsed = json.load(f)
+                    if isinstance(parsed, dict):
+                        titles = parsed
+                except ValueError:
+                    pass
         result = []
         for i in range(book["chapter_count"]):
             result.append({
                 "index": i,
                 "title": titles.get(str(i)) or f"第 {i + 1} 章",
             })
-        return jsonify(result)
+        return result
 
     @app.get("/api/books/<book_hash>/chapter/<int:chapter_index>")
     def chapter(book_hash, chapter_index):
@@ -372,13 +413,16 @@ def create_app(cfg, static_folder: str | None = None,
                     "need_file": True,
                 }), 409
             return jsonify({"error": "章节不存在。"}), 404
-        return jsonify({
+        payload = {
             "index": chapter_index,
             "total_chapters": book["chapter_count"],
             "html": html,
             "translations": store.get_chapter_translations(book_hash, chapter_index),
             "highlights": store.get_highlights(book_hash, chapter_index),
-        })
+        }
+        if request.args.get("toc") == "1":
+            payload["chapters"] = chapter_titles(book_hash, book)
+        return jsonify(payload)
 
     @app.post("/api/books/<book_hash>/locate")
     def locate_word(book_hash):
@@ -397,35 +441,24 @@ def create_app(cfg, static_folder: str | None = None,
         if not word:
             return jsonify({"error": "没有指定要查找的词。"}), 400
 
-        key = (book_hash, word.lower())
-        with _LOCATE_LOCK:
-            cached = _LOCATE_CACHE.get(key)
-        if cached:
-            return jsonify(cached)
-
+        if len(word) > 2000:
+            return jsonify(error="查找内容过长。"), 400
         book_dir = os.path.join(cfg.books_dir, book_hash)
         needle = word.lower()
-        for ci in range(book["chapter_count"]):
-            html = get_chapter_html(book_dir, ci)
-            if not html:
-                continue
-            soup = BeautifulSoup(html, "html.parser")
-            for span in soup.select("span.seg"):
-                seg_i = span.get("data-i")
-                if seg_i is None:
+        result = store.locate(book_hash, needle)
+        if result and os.path.isfile(os.path.join(book_dir, f"ch_{result['chapter_index']}.html")):
+            return jsonify(result)
+        # 兼容只有 HTML 或段落表不完整的老书。完整书未命中时无需重复解析。
+        if result or not book.get("seg_count") or store.stats(book_hash)["total"] != book["seg_count"]:
+            from bs4 import BeautifulSoup
+            for ci in range(book["chapter_count"]):
+                html = get_chapter_html(book_dir, ci)
+                if not html:
                     continue
-                text = " ".join(span.get_text(" ", strip=True).split())
-                if needle in text.lower():
-                    result = {
-                        "chapter_index": ci,
-                        "seg_index": int(seg_i),
-                        "text": text[:300],
-                    }
-                    with _LOCATE_LOCK:
-                        if len(_LOCATE_CACHE) > 500:
-                            _LOCATE_CACHE.clear()
-                        _LOCATE_CACHE[key] = result
-                    return jsonify(result)
+                for span in BeautifulSoup(html, "html.parser").select("span.seg[data-i]"):
+                    text = " ".join(span.get_text(" ", strip=True).split())
+                    if needle in text.lower():
+                        return jsonify(chapter_index=ci, seg_index=int(span["data-i"]), text=text[:300])
         return jsonify({"error": "没有在原文里找到这个词所在的句子。"}), 404
 
     # ------------------------------------------------------------------
@@ -548,7 +581,7 @@ def create_app(cfg, static_folder: str | None = None,
     @app.get("/api/dictionary/history")
     def dict_history():
         """返回查词记录（最近查的排前面），供词典面板显示。"""
-        return jsonify(store.list_dict_history())
+        return jsonify(store.list_dict_history(engine=app.config["TRANSLATOR"].lookup_cache_tag))
 
     @app.delete("/api/dictionary/history")
     def clear_dict_history():
@@ -573,26 +606,27 @@ def create_app(cfg, static_folder: str | None = None,
         设计取舍：
           * 若整本书的“全文翻译”任务正在跑，本接口不重复翻译，直接返回该章现有结果
             （后台任务会陆续把这一章翻好），避免重复扣费。
-          * 用 _CHAPTER_LOCK 串行化“按章翻译”，防止快速滚动时并发触发多章同时翻译。
+          * 用 chapter_lock 串行化“按章翻译”，防止快速滚动时并发触发多章同时翻译。
           * 翻译完返回该章最新的译文与划线，前端直接覆盖本地缓存并重绘即可。
         """
-        if not store.get_book(book_hash):
-            return jsonify({"error": "书不存在。"}), 404
-
-        # 全文翻译正在跑 → 交给它补全，这里直接返回当前结果（不重复花钱）
-        with _JOBS_LOCK:
-            job = JOBS.get(book_hash)
-            if job and job["progress"]["status"] == "running":
-                return jsonify({
-                    "translations": store.get_chapter_translations(book_hash, chapter_index),
-                    "highlights": store.get_highlights(book_hash, chapter_index),
-                    "result": {"total": 0, "done": 0, "failed": 0, "cancelled": False},
-                    "busy": True,
-                })
-
         try:
-            with _CHAPTER_LOCK:
-                result = app.config["TRANSLATOR"].translate_chapter(book_hash, chapter_index)
+            with chapter_lock:
+                with jobs_lock:
+                    book = store.get_book(book_hash)
+                    if not book or chapter_index >= book["chapter_count"]:
+                        return jsonify(error="章节不存在。"), 404
+                    if jobs.get(book_hash, {}).get("progress", {}).get("status") == "running":
+                        return jsonify(
+                            translations=store.get_chapter_translations(book_hash, chapter_index),
+                            highlights=store.get_highlights(book_hash, chapter_index),
+                            result=dict(total=0, done=0, failed=0, cancelled=False), busy=True)
+                    chapter_jobs[book_hash] = cancel = threading.Event()
+                try:
+                    result = app.config["TRANSLATOR"].translate_chapter(book_hash, chapter_index, cancel)
+                finally:
+                    with jobs_lock:
+                        chapter_jobs.pop(book_hash, None)
+                        jobs_lock.notify_all()
         except FatalAPIError as exc:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:
@@ -607,11 +641,10 @@ def create_app(cfg, static_folder: str | None = None,
     @app.post("/api/books/<book_hash>/translate")
     def start_translate(book_hash):
         """启动全文翻译（后台线程）。"""
-        if not store.get_book(book_hash):
-            return jsonify({"error": "书不存在。"}), 404
-
-        with _JOBS_LOCK:
-            job = JOBS.get(book_hash)
+        with jobs_lock:
+            if not store.get_book(book_hash):
+                return jsonify(error="书不存在。"), 404
+            job = jobs.get(book_hash)
             if job and job["progress"]["status"] == "running":
                 return jsonify(job["progress"])  # 已在翻译中
             stats = store.stats(book_hash)
@@ -623,19 +656,22 @@ def create_app(cfg, static_folder: str | None = None,
                 "failed": stats["failed"],
                 "message": "正在准备术语表…",
             }
-            JOBS[book_hash] = {"cancel": cancel, "progress": progress}
+            jobs[book_hash] = {"cancel": cancel, "progress": progress}
 
-        threading.Thread(
-            target=_run_translation,
-            args=(app.config["TRANSLATOR"], book_hash, cancel, progress),
-            daemon=True,
-        ).start()
+        translator = app.config["TRANSLATOR"]
+
+        def worker():
+            with jobs_lock:
+                jobs_lock.wait_for(lambda: book_hash not in chapter_jobs or cancel.is_set())
+            _run_translation(translator, book_hash, cancel, progress)
+
+        threading.Thread(target=worker, daemon=True).start()
         return jsonify(progress)
 
     @app.get("/api/books/<book_hash>/translate/progress")
     def translate_progress(book_hash):
-        with _JOBS_LOCK:
-            job = JOBS.get(book_hash)
+        with jobs_lock:
+            job = jobs.get(book_hash)
         if job:
             return jsonify(job["progress"])
         # 没有正在跑的任务：返回数据库里的静态进度
@@ -646,12 +682,13 @@ def create_app(cfg, static_folder: str | None = None,
 
     @app.post("/api/books/<book_hash>/translate/cancel")
     def cancel_translate(book_hash):
-        with _JOBS_LOCK:
-            job = JOBS.get(book_hash)
-        if job:
-            job["cancel"].set()
-            job["progress"]["message"] = "正在停止…"
-            return jsonify({"ok": True})
+        with jobs_lock:
+            job = jobs.get(book_hash)
+            if job and job["progress"]["status"] == "running":
+                job["cancel"].set()
+                job["progress"]["message"] = "正在停止…"
+                jobs_lock.notify_all()
+                return jsonify({"ok": True})
         return jsonify({"ok": False, "message": "没有正在进行的任务。"})
 
     # ------------------------------------------------------------------
@@ -682,10 +719,10 @@ def create_app(cfg, static_folder: str | None = None,
             return jsonify({"error": "主题只能是 light 或 dark。"}), 400
         try:
             with _CONFIG_LOCK:
-                save_theme(DEFAULT_CONFIG_PATH, theme)
+                save_theme(config_path, theme)
+                cfg.default_theme = theme
         except OSError as exc:
             return jsonify({"error": f"保存主题失败：{exc}"}), 500
-        cfg.default_theme = theme
         return jsonify({"ok": True, "theme": theme})
 
     @app.post("/api/settings")
@@ -702,13 +739,16 @@ def create_app(cfg, static_folder: str | None = None,
         base_url = (body.get("base_url") or "").strip().rstrip("/")
         model = (body.get("model") or "").strip()
 
-        if not api_key:
+        if not api_key or api_key == "sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx":
             return jsonify({"error": "请填写 API Key。"}), 400
         if not base_url.startswith(("http://", "https://")):
             return jsonify({"error": "Base URL 要以 http:// 或 https:// 开头（通常以 /v1 结尾）。"}), 400
         if not model:
             return jsonify({"error": "请填写模型名。"}), 400
 
+        idle = body.get("idle_minutes")
+        if "idle_minutes" in body and (type(idle) is not int or idle not in IDLE_MINUTES):
+            return jsonify(error="请选择有效的空闲时间。"), 400
         # ---- 查词引擎（可选：前端没传就保持原样）----
         lookup_engine = None
         lookup_key = lookup_url = lookup_model = None
@@ -730,22 +770,22 @@ def create_app(cfg, static_folder: str | None = None,
 
         try:
             with _CONFIG_LOCK:
-                save_api_settings(DEFAULT_CONFIG_PATH, api_key, base_url, model)
+                lookup = None
                 if lookup_engine is not None:
-                    save_lookup_settings(DEFAULT_CONFIG_PATH, lookup_engine,
-                                         lookup_key or "", lookup_url or "",
-                                         lookup_model or "")
+                    lookup = dict(engine=lookup_engine, api_key=lookup_key, base_url=lookup_url,
+                                  model=lookup_model)
+                save_api_settings(config_path, api_key, base_url, model, lookup, idle)
+                fresh = load_config(config_path)
+                for name in ("api_key", "base_url", "model", "idle_minutes",
+                             "lookup_engine", "lookup_api_key",
+                             "lookup_base_url", "lookup_model", "vision_api_key", "vision_base_url"):
+                    setattr(cfg, name, getattr(fresh, name))
+                app.config["TRANSLATOR"] = Translator(cfg, store)
+        except ConfigError as exc:
+            return jsonify(error=str(exc)), 400
         except OSError as exc:
             return jsonify({"error": f"写入 config.ini 失败：{exc}"}), 500
 
-        # 立即生效：更新内存配置 + 换掉正在用的翻译器（后续翻译就用新 Key 了）
-        cfg.api_key, cfg.base_url, cfg.model = api_key, base_url, model
-        if lookup_engine is not None:
-            cfg.lookup_engine = lookup_engine
-            cfg.lookup_api_key = lookup_key or api_key
-            cfg.lookup_base_url = (lookup_url or base_url).rstrip("/")
-            cfg.lookup_model = lookup_model or model
-        app.config["TRANSLATOR"] = Translator(cfg, store)
         return jsonify({
             "ok": True,
             "lookup_effective": app.config["TRANSLATOR"].lookup_engine_name,
@@ -792,9 +832,14 @@ def create_app(cfg, static_folder: str | None = None,
         anno_type = body.get("type")
         if anno_type not in (ANNO_BOOKMARK, ANNO_HIGHLIGHT, ANNO_NOTE):
             return jsonify({"error": "标注类型非法。"}), 400
+        if not store.get_book(book_hash):
+            return jsonify(error="书不存在。"), 404
+        if any(body.get(k) is not None and (type(body[k]) is not int or not 0 <= body[k] < 2**63)
+               for k in ("chapter_index", "seg_index", "start", "end")):
+            return jsonify(error="标注位置无效。"), 400
         anno_id = store.add_annotation(
             book_hash=book_hash,
-            chapter_index=int(body.get("chapter_index", 0)),
+            chapter_index=body.get("chapter_index") or 0,
             seg_index=body.get("seg_index"),
             anno_type=anno_type,
             text=body.get("text", ""),
@@ -815,6 +860,8 @@ def create_app(cfg, static_folder: str | None = None,
     # ------------------------------------------------------------------
     @app.post("/api/books/<book_hash>/progress")
     def save_progress(book_hash):
+        if not store.get_book(book_hash):
+            return jsonify(error="书不存在。"), 404
         body = request.get_json(silent=True) or {}
         try:
             chapter_index = int(body.get("chapter_index") or 0)
@@ -837,6 +884,8 @@ def create_app(cfg, static_folder: str | None = None,
                 percent = float(prev.get("percent") or 0)
         else:
             percent = float(prev.get("percent") or 0)
+        if not math.isfinite(percent) or not 0 <= percent <= 1:
+            return jsonify(error="阅读进度应在 0 到 1 之间。"), 400
         store.set_progress(book_hash, chapter_index, seg_index, percent)
         return jsonify({"ok": True})
 
@@ -864,27 +913,27 @@ def create_app(cfg, static_folder: str | None = None,
         except OSError:
             pass
 
-        import socket as _socket
-        def _port_open(host, port):
-            with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as sk:
-                sk.settimeout(0.4)
-                return sk.connect_ex((host, port)) == 0
-
+        from local_llm import port_open, is_warming, is_sleeping
         base_url = (cfg_local.base_url or "")
         is_local = "127.0.0.1" in base_url or "localhost" in base_url
         port = 8080
         try:
             from urllib.parse import urlparse
             u = urlparse(base_url)
-            if u.port:
+            if is_local and u.port:
                 port = u.port
         except Exception:
             pass
 
+        running = port_open("127.0.0.1", port, timeout=.06)
+        warming = is_warming(port)
         return jsonify({
             "installed": bool(models),
+            "idle_minutes": cfg_local.idle_minutes,
+            "sleeping": bool(cfg_local.idle_minutes and running and not warming and is_sleeping(port)),
             "models": models,
-            "running": _port_open("127.0.0.1", port),
+            "running": running,
+            "warming": warming,
             "port": port,
             "base_url": f"http://127.0.0.1:{port}/v1",
             "current_local": is_local,
@@ -902,13 +951,14 @@ def create_app(cfg, static_folder: str | None = None,
         try:
             from urllib.parse import urlparse
             u = urlparse(cfg_local.base_url or "")
-            if u.port:
+            if u.hostname in ("127.0.0.1", "localhost", "::1") and u.port:
                 port = u.port
         except Exception:
             pass
-        if not _llm.llama_exe(base) or not _llm.first_model(base):
+        if not os.path.isfile(_llm.llama_exe(base)) or not _llm.first_model(base):
             return jsonify({"error": "没找到 llama-server.exe 或模型文件（local-llm 目录不完整）。"}), 400
-        ok = _llm.start(base, port, cfg_local.model or "", wait=60)
+        ok = _llm.start(base, port, cfg_local.model or "", wait=60,
+                        idle_minutes=cfg_local.idle_minutes)
         if not ok:
             return jsonify({"error": "本地服务没能启动，详见 local-llm/server.log"}), 500
         return jsonify({"ok": True, "port": port})
@@ -981,6 +1031,8 @@ def create_app(cfg, static_folder: str | None = None,
             if cfg_path:
                 with _CONFIG_LOCK:
                     save_cloud_settings(cfg_path, url, key)
+        except ConfigError as exc:
+            return jsonify(error=str(exc)), 400
         except OSError as exc:
             return jsonify({"error": f"写入 config.ini 失败：{exc}"}), 500
 
@@ -1103,28 +1155,23 @@ def _run_translation(translator: Translator, book_hash: str,
     """在后台线程里跑完整本书的翻译，并把进度写进 progress 字典。"""
 
     def on_progress(done: int, failed: int, total: int) -> None:
-        progress["done"] = done
-        progress["failed"] = failed
-        progress["total"] = total
-        progress["message"] = "正在翻译…"
+        progress.update(done=done, failed=failed, total=total,
+                        message="正在停止…" if cancel.is_set() else "正在翻译…")
 
     try:
+        if cancel.is_set():
+            progress.update(status="cancelled", message="已停止")
+            return
         result = translator.translate_book(book_hash, cancel, on_progress)
-        progress["done"] = result["done"]
-        progress["failed"] = result["failed"]
-        progress["total"] = result["total"]
-        if result["cancelled"]:
-            progress["status"] = "cancelled"
-            progress["message"] = "已停止（下次点击会从断点继续）。"
+        if result["cancelled"] or cancel.is_set():
+            status, message = "cancelled", "已停止，可从断点继续。"
         else:
-            progress["status"] = "done"
-            progress["message"] = (
-                f"翻译完成，共 {result['done']} 段"
-                + (f"，{result['failed']} 段失败。" if result["failed"] else "。")
-            )
+            status = "done"
+            message = (f"翻译完成，共 {result['done']} 段"
+                       + (f"，{result['failed']} 段失败。" if result["failed"] else "。"))
+        progress.update(status=status, message=message, done=result["done"],
+                        failed=result["failed"], total=result["total"])
     except FatalAPIError as exc:
-        progress["status"] = "error"
-        progress["message"] = str(exc)
+        progress.update(status="error", message=str(exc))
     except Exception as exc:
-        progress["status"] = "error"
-        progress["message"] = f"翻译过程中出错：{exc}"
+        progress.update(status="error", message=f"翻译过程中出错：{exc}")

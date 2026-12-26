@@ -2,10 +2,6 @@
 """
 app.py —— 桌面 App 入口（PyInstaller 打包用）
 ==============================================
-和 main.py 的区别：
-    main.py  → 起服务 + 打开浏览器（开发 / 脚本方式使用）
-    app.py   → 起服务 + 打开一个独立原生窗口（pywebview），像正常软件
-
 名称 / 图标：
     窗口标题、快捷方式、任务栏都叫「译读 · 英文阅读器」，图标由 make_icon.py 生成。
     改名字只需要改 APP_TITLE；改图标替换 icon.ico / static/brand.png 后重新打包。
@@ -25,7 +21,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import socket
 import sys
 import threading
 import time
@@ -38,8 +33,8 @@ APP_TITLE = "译读 · 英文阅读器"
 # 标题栏用 Windows 11 的 DWMWA_CAPTION_COLOR 直接染成同一个颜色，
 # 看起来就像页面一直延伸到窗口最上面。
 THEME_COLORS = {
-    "light": {"bg": "#f7f7f5", "text": "#1a1a1a", "border": "#e5e5e5"},
-    "dark": {"bg": "#16181c", "text": "#d6d6d6", "border": "#2f333a"},
+    "light": {"bg": "#f6f7fa", "text": "#1d1d1f", "border": "#dfe2e9"},
+    "dark": {"bg": "#17181b", "text": "#f2f2f5", "border": "#383a42"},
 }
 
 
@@ -58,41 +53,24 @@ def _resource_dir() -> str:
     return _base_dir()
 
 
-def _port_open(host: str, port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(0.5)
-        return s.connect_ex((host, port)) == 0
+def _bind_server(app, host, port):
+    """直接绑定监听套接字，避免探测与启动之间的竞争及 Windows 连接超时。"""
+    from werkzeug.serving import ThreadedWSGIServer, WSGIRequestHandler
 
+    class LocalHandler(WSGIRequestHandler):
+        # Headers 与小段正文分次写入，回环连接不必等待对端延迟确认。
+        disable_nagle_algorithm = True
 
-def _http_ready(host: str, port: int, timeout: float = 2.0) -> bool:
-    """
-    端口通 ≠ 服务活着。
+    class WindowServer(ThreadedWSGIServer):
+        allow_reuse_address = False
 
-    踩过的坑（2026-11-06）：上一个实例正在退出，5000 端口还没释放，
-    新实例一探测"端口开着"就以为有人在跑，于是自己不启动服务、直接开窗口 ——
-    上一秒旧进程彻底没了，窗口就成了「127.0.0.1 拒绝连接」。
-    所以必须真的发一次 HTTP 请求，拿到 200 才算服务在位。
-    """
-    try:
-        import urllib.request
-        with urllib.request.urlopen(
-            f"http://{host}:{port}/api/books", timeout=timeout
-        ) as resp:
-            return resp.status == 200
-    except Exception:
-        return False
-
-
-def _wait_server(host: str, port: int, timeout: float = 15.0) -> bool:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if _port_open(host, port) and _http_ready(host, port, timeout=1.0):
-            return True
-        time.sleep(0.25)
-    return False
-
-
-_LOCAL_LLM_STARTED = False
+    for candidate in range(port, min(65536, port + 20)):
+        try:
+            return WindowServer(host, candidate, app, handler=LocalHandler)
+        except SystemExit as exc:  # Werkzeug 在 bind 失败时退出
+            if exc.code != 1:
+                raise
+    raise OSError("本机没有可用的服务端口")
 
 
 def _start_local_llm(cfg) -> None:
@@ -103,38 +81,28 @@ def _start_local_llm(cfg) -> None:
     忘了先起服务只会得到"网络超时或连接失败"，非常劝退。
     只在本机地址时触发；云端（DeepSeek 等）完全不受影响。
     """
-    global _LOCAL_LLM_STARTED
     import urllib.parse
-    from local_llm import is_running, start
+    from local_llm import warm_up
 
     base = (cfg.base_url or "").strip()
     if not base:
         return
     try:
         u = urllib.parse.urlparse(base)
+        port = u.port or 8080
     except ValueError:
         return
     host = u.hostname
     if host not in ("127.0.0.1", "localhost", "::1"):
         return
-    port = u.port or 8080
 
-    if is_running(port, host):
-        _LOCAL_LLM_STARTED = True
-        return
-
-    ok = start(_base_dir(), port, cfg.model or "")
-    _LOCAL_LLM_STARTED = True
-    if ok:
-        print(f"[本地模型] 已就绪：{base}", file=sys.stderr)
-    else:
-        print("[本地模型] 启动失败，详见 local-llm/server.log", file=sys.stderr)
+    warm_up(_base_dir(), port, cfg.model or "", cfg.idle_minutes)
 
 
 def _stop_local_llm() -> None:
-    if _LOCAL_LLM_STARTED:
-        from local_llm import stop
-        stop()
+    # 也包括从设置页手动启动的服务。stop 只处理当前进程创建的句柄。
+    from local_llm import stop
+    stop()
 
 
 def _ensure_static_in_base() -> None:
@@ -189,7 +157,7 @@ def _find_hwnd(window) -> int:
         return 0
 
 
-def _apply_titlebar(hwnd: int, theme: str) -> None:
+def _apply_titlebar(hwnd: int, theme: str, background: str = "") -> None:
     """把 Windows 标题栏染成和页面背景相同的颜色（Win10 1809+ 尽力而为）。"""
     if not sys.platform.startswith("win") or not hwnd:
         return
@@ -221,7 +189,7 @@ def _apply_titlebar(hwnd: int, theme: str) -> None:
                 break
 
         # Win11：直接指定标题栏 / 文字 / 边框颜色，做到“无缝衔接”
-        caption = ctypes.c_uint(_colorref(colors["bg"]))
+        caption = ctypes.c_uint(_colorref(background or colors["bg"]))
         text = ctypes.c_uint(_colorref(colors["text"]))
         border = ctypes.c_uint(_colorref(colors["border"]))
         dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), 35, ctypes.byref(caption), 4)
@@ -258,11 +226,15 @@ class AppApi:
         self._theme = "dark" if theme == "dark" else "light"
         self._window = None
         self._hwnd = 0
+        self._background = ""
 
     def attach(self, window) -> None:
         self._window = window
 
-    def set_theme(self, theme: str) -> bool:
+    def set_theme(self, theme: str, background: str = "") -> bool:
+        import re
+        valid = isinstance(background, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", background)
+        self._background = background if valid else ""
         self._theme = "dark" if str(theme).lower() == "dark" else "light"
         self.apply_current()
         return True
@@ -271,7 +243,7 @@ class AppApi:
         hwnd = self._hwnd or _find_hwnd(self._window)
         if hwnd:
             self._hwnd = hwnd
-            _apply_titlebar(hwnd, self._theme)
+            _apply_titlebar(hwnd, self._theme, self._background)
 
 def _after_start(window, api: AppApi) -> None:
     """窗口和页面都起来之后：套一次标题栏颜色，并接管 pywebview 的系统主题回调。"""
@@ -296,60 +268,55 @@ def _after_start(window, api: AppApi) -> None:
     api.apply_current()
 
 
+def _config_path() -> str:
+    """仅在首次运行时创建可阅读的离线配置，绝不覆盖已有文件。"""
+    from pathlib import Path
+    dest = Path(_base_dir()) / "config.ini"
+    if not dest.exists():
+        sample = (Path(_resource_dir()) / "config.example.ini").read_text("utf8")
+        try:
+            with dest.open("x", encoding="utf8") as file:
+                file.write(sample.replace("sk-" + "x" * 32, "sk-not-configured"))
+        except FileExistsError:
+            pass
+    return str(dest)
+
+
 def main() -> int:
     # ---- 读配置（exe 模式下 config.ini 在 exe 旁边）----
     from config import ConfigError, load_config
 
     try:
-        cfg = load_config(os.path.join(_base_dir(), "config.ini"))
-    except ConfigError as exc:
+        cfg = load_config(_config_path())
+    except (ConfigError, OSError) as exc:
         # 没有窗口可弹，退回控制台报错（--noconsole 下写 stderr 便于排查）
         print(f"[配置错误] {exc}", file=sys.stderr)
         return 1
-
-    # 配置指向本机 → 自动把本地翻译服务拉起来（云端配置不受影响）
-    _start_local_llm(cfg)
 
     from server import create_app
 
     app = create_app(cfg)
 
-    # exe 模式：把打包在只读资源里的新 css/js/图标覆盖到 exe 旁的 static
+    # exe 模式只补齐缺失的资源，不覆盖本地修改。
     # （static 目录本身由 create_app 按 cfg.books_dir 自动定位，源码/exe 一致）
     if getattr(sys, "frozen", False):
         _ensure_static_in_base()
 
-    # ---- 每个窗口都用自己启动的后端，绝不复用别的实例的服务 ----
-    # 2026-12-21 踩过的坑（截图报「加载失败: Failed to fetch」的根因）：
-    #   以前这里一探测到 5000 端口有服务在应答（比如旧版本的窗口还没关），
-    #   就认为"已经有人在跑"，本实例不再启动后端，窗口直接指向旧实例。
-    #   可旧窗口一关，它的后端也跟着退出了，新窗口就只剩一个空壳，
-    #   点什么都 Failed to fetch。所以现在不管 5000 上有没有人，都自己起一个；
-    #   cfg.port 被占用就顺延到下一个空端口（最多试 19 个）。
-    port = cfg.port
-    if _port_open(cfg.host, cfg.port):
-        port = 0
-        for cand in range(cfg.port + 1, cfg.port + 20):
-            if not _port_open(cfg.host, cand):
-                port = cand
-                break
-        if not port:
-            print("[启动失败] 本机没有可用的服务端口", file=sys.stderr)
-            return 1
-        print(f"[提示] {cfg.port} 已被其他实例/程序占用，本窗口改用 {port}", file=sys.stderr)
+    try:
+        with _bind_server(app, cfg.host, cfg.port) as server:
+            _start_local_llm(cfg)
+            thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+            thread.start()
+            try:
+                return _show_window(cfg, f"http://{cfg.host}:{server.server_port}")
+            finally:
+                server.shutdown()
+                thread.join()
+    finally:
+        _stop_local_llm()
 
-    url = f"http://{cfg.host}:{port}"
 
-    t = threading.Thread(
-        target=lambda: app.run(host=cfg.host, port=port,
-                               debug=False, threaded=True, use_reloader=False),
-        daemon=True,
-    )
-    t.start()
-    if not _wait_server(cfg.host, port):
-        print("[启动失败] 服务未能启动", file=sys.stderr)
-        return 1
-
+def _show_window(cfg, url):
     # ---- 优先用原生窗口；没有 pywebview 就退回浏览器 ----
     try:
         import webview  # noqa: F401  (探测是否安装)
@@ -386,17 +353,13 @@ def main() -> int:
     )
     api.attach(window)
 
-    try:
-        webview.start(
-            func=_after_start,
-            args=(window, api),
-            private_mode=False,          # 【关键】保留 localStorage（主题 / 字号 / 进度）
-            storage_path=webview_data,
-            icon=icon_path,
-        )
-    finally:
-        # 关窗即收工：把自己拉起的本地翻译服务一起停掉，不留后台进程吃显存
-        _stop_local_llm()
+    webview.start(
+        func=_after_start,
+        args=(window, api),
+        private_mode=False,
+        storage_path=webview_data,
+        icon=icon_path,
+    )
     return 0
 
 

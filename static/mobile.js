@@ -17,21 +17,25 @@
     if (el) el.hidden = false;
   });
   const shelfUpdate = document.getElementById("btn-shelf-update");
-  if (shelfUpdate) shelfUpdate.textContent = "更新";
+  if (shelfUpdate) (shelfUpdate.querySelector("span") || shelfUpdate).textContent = "更新";
   const importText = document.getElementById("btn-import-text");
   if (importText) importText.textContent = "导入";
 
   /* ---- 0b. 顶部状态栏区域跟随页面主题，避免浅色页面配黑条 -------------- */
   function syncChromeColor() {
-    if (window.YiduNative && window.YiduNative.setChromeDark) {
-      window.YiduNative.setChromeDark(body.dataset.theme === "dark");
+    const bridge = window.YiduNative;
+    const dark = body.dataset.theme === "dark";
+    if (bridge && bridge.setChromeColor) {
+      bridge.setChromeColor(dark, getComputedStyle(body).getPropertyValue("--bg").trim());
+    } else if (bridge && bridge.setChromeDark) {
+      bridge.setChromeDark(dark);
     }
   }
   syncChromeColor();
   try {
     new MutationObserver(syncChromeColor).observe(body, {
       attributes: true,
-      attributeFilter: ["data-theme"],
+      attributeFilter: ["data-theme", "data-palette"],
     });
   } catch (err) { /* 老 WebView 没有 MutationObserver 时只同步一次 */ }
 

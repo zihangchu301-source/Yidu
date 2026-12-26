@@ -8,161 +8,137 @@ on:
       - "source/**"
       - "static/**"
       - "python_shims/**"
+      - "config.example.ini"
+      - "icon.ico"
       - ".github/workflows/build-apk.yml"
   workflow_dispatch:
 
-# 两次 push 连着来时排队发布，避免两个构建同时改同一个 Release 造成文件错乱
 concurrency:
   group: apk-release
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build and test Windows
+        run: |
+          python -m pip install -r source/requirements.txt pyinstaller
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -X utf8 -m unittest discover -s tests -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Location source
+          python -m PyInstaller --noconfirm EPUBReader.spec
+      - name: Publish desktop application with matching static files
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = Get-Item source/dist/EPUBReader.exe
+          $version = $exe.VersionInfo.ProductVersion
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Missing product version' }
+          $tag = "windows-v$version"
+          New-Item -ItemType Directory -Path portable/static | Out-Null
+          Copy-Item $exe.FullName portable/
+          Copy-Item static/app.js,static/style.css,static/brand.png portable/static/
+          Compress-Archive -Path portable/* -DestinationPath Yidu-Windows.zip
+          gh release view $tag *> $null
+          if ($LASTEXITCODE) {
+            gh release create $tag --target $env:GITHUB_SHA --title "译读 Windows $version" --notes "解压 ZIP 后打开 EPUBReader.exe。升级请同时替换 EXE 和随包的三个静态文件，保留书库与配置。模型和推理引擎需另行安装。"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          gh release upload $tag Yidu-Windows.zip $exe.FullName --clobber
+
   build:
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-
-      - name: Ensure pip for Chaquopy build python
-        run: |
-          python3 -m pip --version || sudo apt-get update && sudo apt-get install -y python3-pip
-          python3 --version
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v3
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.5"
-
-      - name: Build debug APK
+      - name: Check shared UI and Android bootstrap
+        run: |
+          node --check static/app.js
+          node --check static/mobile.js
+          python3 -m pip install flask ebooklib beautifulsoup4 tenacity
+          python3 -m unittest discover -s tests -p test_android.py -v
+      - name: Build signed release
         env:
-          # 固定签名密钥（GitHub Secrets）：保证每次构建签名一致，可直接覆盖安装
           YIDU_KEYSTORE_BASE64: ${{ secrets.YIDU_KEYSTORE_BASE64 }}
           YIDU_KEYSTORE_PASSWORD: ${{ secrets.YIDU_KEYSTORE_PASSWORD }}
           YIDU_KEY_ALIAS: ${{ secrets.YIDU_KEY_ALIAS }}
           YIDU_KEY_PASSWORD: ${{ secrets.YIDU_KEY_PASSWORD }}
         run: |
-          set -o pipefail
-          gradle -p android assembleDebug --no-daemon --stacktrace 2>&1 | tee /tmp/build.log | tail -50
-          status=$?
-          if [ $status -ne 0 ]; then
-            {
-              echo "## Gradle 失败摘要"
-              echo '```'
-              grep -nE "What went wrong|FAILURE|error:|Caused by|chaquopy|Chaquopy|python|Python" /tmp/build.log | head -80
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit $status
-          fi
-
-      - name: Inspect APK
+          test -n "$YIDU_KEYSTORE_BASE64"
+          gradle -p android assembleRelease --no-daemon --stacktrace
+      - name: Verify mobile resources, Python modules and signatures
         run: |
-          set -x
-          APK=$(ls android/app/build/outputs/apk/debug/*.apk | head -1)
-          cp "$APK" android/app/build/outputs/apk/debug/yidu-1.0-debug.apk
-          {
-            echo "## APK 内容诊断"
-            echo '```'
-            ls -lh "$APK"
-            echo "--- chaquopy / python 相关条目 ---"
-            unzip -l "$APK" | grep -Ei "chaquopy|libpython" || echo "(无)"
-            echo "--- 业务代码 app.zip ---"
-            if unzip -l "$APK" | grep -q "assets/chaquopy/app.zip"; then
-              rm -rf /tmp/appchk && mkdir -p /tmp/appchk
-              unzip -q -o "$APK" "assets/chaquopy/app.zip" -d /tmp/appchk
-              unzip -l /tmp/appchk/assets/chaquopy/app.zip || true
-            else
-              echo "(没有 app.zip)"
-            fi
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          ls -l /tmp/appchk/assets/chaquopy/ 2>/dev/null || true
-
-      - name: Assert Python code is bundled
-        run: |
-          APK=$(ls android/app/build/outputs/apk/debug/*.apk | head -1)
-          rm -rf /tmp/appchk && mkdir -p /tmp/appchk
-          unzip -q -o "$APK" "assets/chaquopy/app.imy" -d /tmp/appchk
-          ls -l /tmp/appchk/assets/chaquopy/app.imy
-          unzip -l /tmp/appchk/assets/chaquopy/app.imy | tee /tmp/applist.txt | head -20
-          grep -q "server.pyc" /tmp/applist.txt || { echo "ERROR: app.imy 里没有 server 模块"; exit 1; }
-          grep -q "yidu_android.pyc" /tmp/applist.txt || { echo "ERROR: 缺 yidu_android"; exit 1; }
-          grep -q "openai" /tmp/applist.txt || { echo "ERROR: 缺 openai 兼容层"; exit 1; }
-          echo "OK: Python 业务代码齐全"
-
-      - name: Verify v1 + v2 signature
-        run: |
-          APK=$(ls android/app/build/outputs/apk/debug/yidu-1.0-debug.apk | head -1)
-          echo "--- 签名文件 ---"
-          unzip -l "$APK" | grep -E "META-INF/.*\.(RSA|DSA|EC)" || {
-            echo "ERROR: 缺少 v1 签名文件，部分手机会报「安装包没有签名文件」"; exit 1;
-          }
-          echo "OK: 含 v1 签名"
-
-      - name: Report build error to release notes
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release view android-latest >/dev/null 2>&1 || \
-            gh release create android-latest --prerelease --title "安卓版（自动构建）" --notes "init"
-          MSG=$(grep -A 30 "What went wrong" /tmp/build.log 2>/dev/null | head -40 || true)
-          if [ -z "$MSG" ]; then
-            MSG=$(tail -40 /tmp/build.log 2>/dev/null || echo "no log")
-          fi
-          printf '构建失败（诊断）：\n\n```\n%s\n```\n' "$MSG" > /tmp/notes.md
-          gh release edit android-latest --notes-file /tmp/notes.md
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+          set -eo pipefail
+          cp android/app/build/outputs/apk/release/app-release.apk yidu-1.0-debug.apk
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          from io import BytesIO
+          from pathlib import Path
+          with ZipFile('yidu-1.0-debug.apk') as apk:
+              for path in ('static/app.js', 'static/mobile.js', 'static/style.css', 'static/mobile.css',
+                           'static/brand.png', 'templates/index.html', 'version.json'):
+                  assert apk.read('assets/' + path) == Path('android/app/src/main/assets', path).read_bytes(), path
+              with ZipFile(BytesIO(apk.read('assets/chaquopy/app.imy'))) as app:
+                  for name in ('app', 'server', 'chapters', 'yidu_android', 'openai/__init__'):
+                      assert name + '.pyc' in app.namelist(), name
+          PY
+          SIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$SIGNER" verify --verbose --print-certs yidu-1.0-debug.apk | tee /tmp/sig
+          grep -q '^Verified using v1 .*: true' /tmp/sig
+          grep -q '^Verified using v2 .*: true' /tmp/sig
+          sha256sum yidu-1.0-debug.apk
+      - uses: actions/upload-artifact@v4
         with:
           name: yidu-apk
-          path: android/app/build/outputs/apk/debug/yidu-1.0-debug.apk
+          path: yidu-1.0-debug.apk
           retention-days: 30
-
-      - name: Publish rolling release (手机可直接下载)
+      - name: Publish versioned APK before updating the in-app feed
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -e
+          set -eo pipefail
           TAG=android-latest
-          APKDIR=android/app/build/outputs/apk/debug
-          gh release view "$TAG" >/dev/null 2>&1 || \
-            gh release create "$TAG" --prerelease \
-              --title "安卓版（自动构建）" \
-              --notes "每次推送自动发布新版本。"
-          VER=$(python3 -c "import json;print(json.load(open('android/app/src/main/assets/version.json'))['version_name'])")
-          cp "$APKDIR/yidu-1.0-debug.apk" "$APKDIR/yidu-${VER}.apk"
-
-          # 先传 APK，最后单独传 version.json：
-          # 保证版本文件指向的 yidu-<版本>.apk 已经存在，不会出现"提示更新但下载 404"
-          gh release upload "$TAG" \
-            "$APKDIR/yidu-1.0-debug.apk" \
-            "$APKDIR/yidu-${VER}.apk" --clobber
-          gh release upload "$TAG" android/app/src/main/assets/version.json --clobber
-
-          # 保留最近 3 个版本包：万一某处拿到稍旧的 version.json，
-          # 它指向的 APK 还在，不会 404；同时不让 Release 无限膨胀。
-          mapfile -t stale < <(gh release view "$TAG" --json assets --jq '.assets[].name' \
-            | grep -E '^yidu-1\.0\.[0-9]+\.apk$' | sort -V | head -n -3 || true)
-          for old in "${stale[@]}"; do
-            gh release delete-asset "$TAG" "$old" -y || true
-          done
-
-          # 发布结果自检：文件没齐就让构建失败，别等用户在手机上撞见
+          META=android/app/src/main/assets/version.json
+          VER=$(jq -r .version_name "$META")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release download "$TAG" -p version.json -D /tmp
+            test "$(jq -r .version_code "$META")" -gt "$(jq -r .version_code /tmp/version.json)"
+            gh release download "$TAG" -p yidu-1.0-debug.apk -D /tmp
+            SIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+            "$SIGNER" verify --print-certs /tmp/yidu-1.0-debug.apk > /tmp/previous
+            diff <(grep 'certificate SHA-256 digest:' /tmp/previous) <(grep 'certificate SHA-256 digest:' /tmp/sig)
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --title "译读 Android" --notes "安卓版"
+          fi
+          cp yidu-1.0-debug.apk "yidu-$VER.apk"
+          gh release upload "$TAG" "yidu-$VER.apk" yidu-1.0-debug.apk --clobber
+          gh release upload "$TAG" "$META" --clobber
           gh release view "$TAG" --json assets --jq '.assets[].name' > /tmp/assets.txt
-          for need in "yidu-1.0-debug.apk" "yidu-${VER}.apk" "version.json"; do
-            grep -qx "$need" /tmp/assets.txt || { echo "ERROR: 发布缺少 $need"; exit 1; }
+          for need in "yidu-$VER.apk" yidu-1.0-debug.apk version.json; do
+            grep -Fx "$need" /tmp/assets.txt
           done
-          cat /tmp/assets.txt
-          gh release edit "$TAG" --notes "最新版本 ${VER}（$(date -u +%Y-%m-%dT%H:%MZ)）。手机内点「检查更新」可直接覆盖安装，不会丢数据。"
-          echo "固定下载：https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/yidu-1.0-debug.apk"
-          echo "本版唯一链接：https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/yidu-${VER}.apk"
-
+          gh release edit "$TAG" --title "译读 Android $VER" --notes "推荐下载 [yidu-$VER.apk](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/yidu-$VER.apk)。签名 Release 包，旧版检查更新链接继续有效。支持后台初始化、五套配色与双语阅读。对应源码 $GITHUB_SHA。"

@@ -78,6 +78,7 @@ const backPanelBtn = $("btn-back-panel"); // 从词典 / 划线跳回原文后�
  */
 async function api(method, url, body) {
   const opts = { method };
+  if (url.includes("/chapter/")) opts.priority = "high";
   if (body instanceof FormData) {
     opts.body = body;
   } else if (body !== undefined) {
@@ -218,20 +219,77 @@ function showView(name) {
 
 /* ============================ 2. 书架 ============================ */
 
-/** 加载书库并渲染。 */
+// 为目录、章节等交互请求留出连接。回到书架时只继续可见的封面。
+const coverQueue = new Set();
+let coverLoads = 0;
+
+function loadVisibleCovers() {
+  if (state.book) return;
+  for (const image of coverQueue) {
+    if (coverLoads >= 3) break;
+    coverQueue.delete(image);
+    if (!image.isConnected) continue;
+    ++coverLoads;
+    const done = () => {
+      image.removeEventListener("load", done);
+      image.removeEventListener("error", done);
+      --coverLoads;
+      loadVisibleCovers();
+    };
+    image.addEventListener("load", done);
+    image.addEventListener("error", done);
+    image.src = image.dataset.src;
+    covers.unobserve(image);
+  }
+}
+
+const covers = window.IntersectionObserver && new IntersectionObserver(entries => {
+  for (const {target, isIntersecting} of entries) {
+    if (isIntersecting && target.isConnected) coverQueue.add(target);
+    else coverQueue.delete(target);
+  }
+  loadVisibleCovers();
+}, {rootMargin: "48px"});
+let shelfBooks = [];
+let shelfRequest = 0;
+const shelfQuery = $("shelf-query");
+const shelfOrder = $("shelf-order");
+
 async function loadBooks() {
+  const request = ++shelfRequest;
   try {
     const books = await apiGet("/api/books");
-    bookGrid.innerHTML = "";
-    $("shelf-count").textContent = books.length ? `共 ${books.length} 本` : "";
+    if (request !== shelfRequest) return;
+    shelfBooks = books;
     $("shelf-empty").hidden = books.length > 0;
-
-    books.forEach((book) => bookGrid.appendChild(makeBookCard(book)));
+    if ($("shelf-summary")) $("shelf-summary").hidden = !books.length;
     renderShelfStats(books);
+    renderShelf();
   } catch (err) {
     toast(err.message);
   }
 }
+
+function renderShelf() {
+  const query = shelfQuery?.value.trim().toLowerCase() || "";
+  const books = shelfBooks.filter(b =>
+    !query || [b.title, b.author].some(value => value?.toLowerCase().includes(query)));
+  if (shelfOrder?.value === "time") books.sort((a, b) => b.total_read_seconds - a.total_read_seconds);
+  if (shelfOrder?.value === "title") books.sort((a, b) => a.title.localeCompare(b.title, "zh-CN"));
+  if ($("shelf-no-match")) $("shelf-no-match").hidden = !shelfBooks.length || !!books.length;
+  coverQueue.clear();
+  covers?.disconnect();
+  bookGrid.replaceChildren(...books.map(makeBookCard));
+}
+
+shelfQuery?.addEventListener("input", renderShelf);
+shelfOrder?.addEventListener("change", renderShelf);
+$("shelf-reset")?.addEventListener("click", () => {
+  shelfQuery.value = "";
+  renderShelf();
+  shelfQuery.focus();
+});
+$("empty-import")?.addEventListener("click", () => fileInput.click());
 
 /** 把秒数变成人话：“1 小时 23 分” / “45 分钟” / “38 秒”。 */
 function fmtDuration(totalSec) {
@@ -258,15 +316,15 @@ function renderShelfStats(books) {
   // 总阅读时长：读过（满 1 秒）才显示，没读过不放占位
   const totalSec = books.reduce((s, b) => s + (b.total_read_seconds || 0), 0);
   bar.append(
-    makeStatChip(String(books.length), "本书"),
-    ...(totalSec > 0 ? [makeStatChip(fmtDuration(totalSec), "阅读时长")] : []),
-    makeStatChip(String(highlights), "划线", openNotesOverview),
+    makeStatChip(String(books.length), "本"),
+    ...(totalSec > 0 ? [makeStatChip(fmtDuration(totalSec), "阅读")] : []),
+    makeStatChip(String(highlights), "处划线", openNotesOverview),
   );
 }
 
 /** 统计条上的一张 chip；传了 onClick 就变成可点的（用来打开笔记总览）。 */
 function makeStatChip(num, label, onClick) {
-  const chip = document.createElement("div");
+  const chip = document.createElement(onClick ? "button" : "span");
   chip.className = "stat-chip" + (onClick ? " clickable" : "");
   if (onClick) {
     chip.title = "点这里查看笔记与划线";
@@ -303,14 +361,22 @@ function makeBookCard(book) {
   card.className = "book-card";
 
   // ---- 封面区 ----
-  const wrap = document.createElement("div");
+  const wrap = document.createElement("button");
   wrap.className = "cover-wrap";
+  wrap.setAttribute("aria-label", "阅读 " + book.title);
   wrap.onclick = () => openBook(book);
 
   if (book.cover_url) {
     const cover = document.createElement("img");
     cover.className = "cover";
-    cover.src = book.cover_url;
+    cover.decoding = "async";
+    cover.fetchPriority = "low";
+    if (covers) {
+      cover.dataset.src = book.cover_url;
+      covers.observe(cover);
+    } else {
+      cover.src = book.cover_url;
+    }
     cover.alt = book.title;
     // 封面加载失败 → 换成首字色块（不再是一片空白）
     cover.onerror = () => {
@@ -320,16 +386,6 @@ function makeBookCard(book) {
     wrap.appendChild(cover);
   } else {
     wrap.appendChild(makeCoverFallback(book.title));
-  }
-
-  // 左上角状态徽章（只表示“翻译状态”，不显示百分比进度）
-  // 中文书没有翻译概念（language = "zh"），不显示徽章
-  if ((book.language || "en") !== "zh") {
-    const finished = total > 0 && done >= total;
-    const badge = document.createElement("span");
-    badge.className = finished ? "book-badge done" : "book-badge";
-    badge.textContent = finished ? "已译完" : done > 0 ? "翻译中" : "未翻译";
-    wrap.appendChild(badge);
   }
 
   // 右上角删除按钮（垃圾桶图标）
@@ -344,7 +400,7 @@ function makeBookCard(book) {
     e.stopPropagation(); // 别触发“打开这本书”
     askDeleteBook(book);
   };
-  wrap.appendChild(del);
+  del.setAttribute("aria-label", "删除 " + book.title);
 
   // ---- 书名 / 作者 / 划线笔记 ----
   const title = document.createElement("div");
@@ -356,19 +412,30 @@ function makeBookCard(book) {
   sub.textContent =
     book.author && book.author !== "未知作者" ? book.author : `共 ${book.chapter_count || 0} 章`;
 
-  card.append(wrap, title, sub);
+  title.title = book.title;
+  title.onclick = wrap.onclick;
+  card.append(wrap, del, title, sub);
 
-  // 标注统计 + 阅读时长：有过记录才显示（0 时不占地方，卡片更干净）。「想法」功能已删除
-  const c = book.counts || {};
-  const bits = [];
-  if ((c.highlight || 0) > 0) bits.push(`划线 ${c.highlight || 0}`);
-  if ((book.total_read_seconds || 0) > 0) bits.push(`读了 ${fmtDuration(book.total_read_seconds)}`);
-  if (bits.length) {
-    const annos = document.createElement("div");
-    annos.className = "book-annos";
-    annos.textContent = bits.join("　·　");
-    card.appendChild(annos);
+  const meta = document.createElement("div");
+  meta.className = "book-annos";
+  if (book.language !== "zh") {
+    const badge = document.createElement("span");
+    const finished = total > 0 && done >= total;
+    badge.className = finished ? "book-badge done" : "book-badge";
+    badge.textContent = finished ? "已译完" : done ? "部分已译" : "未翻译";
+    meta.append(badge);
   }
+  const count = book.counts?.highlight;
+  const sec = book.total_read_seconds;
+  if (count) meta.append(Object.assign(document.createElement("span"), {textContent: count + " 划线"}));
+  if (sec) {
+    const duration = fmtDuration(sec);
+    const time = document.createElement("time");
+    time.title = "已读 " + duration;
+    time.textContent = duration.replace(" 小时 ", "h ").replace(/ 分钟?$/, "m").replace(" 小时", "h").replace(" 秒", "s");
+    meta.append(time);
+  }
+  if (meta.childElementCount) card.append(meta);
   return card;
 }
 
@@ -395,6 +462,8 @@ $("confirm-ok").onclick = async () => {
   if (!book) return;
   try {
     await apiDelete(`/api/books/${book.book_hash}`);
+    delete progressCache[book.book_hash];
+    localStorage.removeItem("progress:" + book.book_hash);
     toast("已删除");
     loadBooks();
   } catch (err) {
@@ -435,12 +504,13 @@ async function importEpubFile(file) {
     } else {
       toast(`导入成功：${data.title}`);
     }
+    if (shelfQuery) shelfQuery.value = "";
     loadBooks();
   } catch (err) {
     toast(err.message);
   } finally {
     importBtn.disabled = false;
-    importText.textContent = "导入 EPUB";
+    importText.textContent = IS_ANDROID ? "导入" : "导入 EPUB";
     fileInput.value = ""; // 允许重复选择同一个文件
   }
 }
@@ -952,9 +1022,48 @@ function refreshDictPanel() {
 }
 
 
+// 书与章节分别标记代次。迟到的网络响应不能覆盖新书或目录跳转。
+let readingSession = 0;
+let chapterRequest = 0;
+let restoreTimers = [];
+let pendingChapter = false;
+
+function cancelRestore() {
+  restoreTimers.forEach(clearTimeout);
+  restoreTimers = [];
+}
+for (const event of ["wheel", "pointerdown", "keydown"]) {
+  readerContent.addEventListener(event, cancelRestore, {passive: true});
+}
+
+function leaveBook() {
+  if (state.book && readerContent.firstElementChild) saveProgressNow(state.book.book_hash);
+  ++readingSession;
+  ++chapterRequest;
+  pendingChapter = false;
+  cancelRestore();
+  clearTimeout(progressSaveTimer);
+  stopReadTimer();
+  stopPolling();
+  stopTts();
+  loadingAdjacent = false;
+  chapterJumping = false;
+  translateBar.hidden = true;
+  state.lastSavedChapter = null;
+  state.book = null;
+  state.chapters = [];
+  state.chapterTranslations = {};
+  state.chapterHighlights = {};
+  lastSelection = {text: "", segIndex: null};
+  releaseImages();
+  readerContent.replaceChildren();
+  state.translateInFlight = new Set();
+}
+
 /** 打开一本书，进入阅读器。 */
 async function openBook(book) {
-  stopTts(); // 上一次的朗读（如果还在）先停掉，免得换书了还在念旧内容
+  leaveBook();
+  const session = readingSession;
   hideBackPanel(); // 换书了就不再显示上一本书的「返回词典 / 返回划线」
   clearJumpHighlight();
   state.book = book;
@@ -966,44 +1075,32 @@ async function openBook(book) {
   syncSingleChapterUI();
   state.chapterIndex = 0;
   // 换书时重置「按需翻译」的防重集合（显示语言沿用上次选择，见 setLangMode）
-  state.translateInFlight.clear();
   state.translateAttempted.clear();
+  if ($("reader-book")) $("reader-book").textContent = book.title;
   readerTitle.textContent = book.title;
   showView("reader");
   // 打开书时先把顶部栏露一下（让用户知道控件在这），之后靠鼠标位置控制显隐
   showChromeTemporarily(2200);
 
-  // 加载目录，然后把进度恢复到上次读到的章节
-  try {
-    state.chapters = await apiGet(`/api/books/${book.book_hash}/chapters`);
-  } catch (err) {
-    state.chapters = [{ index: 0, title: "正文" }];
-  }
-  // 进度来源优先级：后端数据库（可同步、换设备能续读）→ localStorage（老版本迁过来的）
+  await progressReady;
+  if (session !== readingSession) return;
   const remote = progressCache[book.book_hash];
-  const fromDb = remote && Number.isInteger(remote.chapter_index) ? remote.chapter_index : null;
-  const saved = fromDb !== null
-    ? fromDb
-    : parseInt(localStorage.getItem(`progress:${book.book_hash}`) || "0", 10);
-  const startIndex = Math.min(saved || 0, Math.max(0, state.chapters.length - 1));
-
-  // 清掉上一本书残留的缓存，从上次读到的章节开始加载
-  state.chapterTranslations = {};
-  state.chapterHighlights = {};
+  const saved = remote?.chapter_index ?? Number(localStorage.getItem(`progress:${book.book_hash}`));
+  const startIndex = Math.max(0, Math.min(Number.isInteger(saved) ? saved : 0,
+    Math.max(0, (book.chapter_count || 1) - 1)));
   try {
-    await resetToChapter(startIndex);
+    if (!await resetToChapter(startIndex, true)) return;
   } catch (err) {
-    toast(`加载失败：${err.message}`);
+    if (session === readingSession) toast(`加载失败：${err.message}`);
+    return;
   }
-
-  // 回到上次读到的**段落**，而不是这一章的开头。
-  // 图片 / 字体加载会改变高度，所以隔一会儿再校一次。
-  if (remote && remote.chapter_index === startIndex && remote.seg_index !== null
-      && remote.seg_index !== undefined) {
-    const seg = remote.seg_index;
-    scrollToSeg(seg);
-    setTimeout(() => scrollToSeg(seg), 400);
-    setTimeout(() => scrollToSeg(seg), 1100);
+  if (session !== readingSession) return;
+  if (remote?.chapter_index === startIndex && remote.seg_index != null) {
+    scrollToSeg(remote.seg_index);
+    // 只为尚未解码的图片校正位置。用户主动滚动时取消。
+    if (readerContent.querySelector("img")) {
+      restoreTimers = [400, 1100].map(ms => setTimeout(() => scrollToSeg(remote.seg_index), ms));
+    }
   }
 
   // 同步一次翻译进度（如果之前翻过一部分，直接显示开关可用）
@@ -1039,8 +1136,8 @@ function stopReadTimer() {
     clearInterval(state.readTimer);
     state.readTimer = null;
   }
-  // 零头够 15 秒才值得发一次请求；太少就不计较了
-  if (state.readAccum >= READ_HEARTBEAT / 2 && state.book) {
+  // 切书时也保留不足一次心跳的阅读秒数。
+  if (state.readAccum > 0 && state.book) {
     reportReadTime(Math.round(state.readAccum));
   }
   state.readAccum = 0;
@@ -1070,6 +1167,7 @@ let savedLangMode = "en";
 function syncLangSwitch() {
   langSwitch.querySelectorAll("button").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.mode === state.langMode);
+    btn.setAttribute("aria-pressed", String(btn.dataset.mode === state.langMode));
   });
 }
 
@@ -1105,8 +1203,8 @@ function applyLangModeForBook() {
 */
 
 /** 向后端要一章的数据（HTML + 中文缓存 + 划线）。 */
-function fetchChapter(index) {
-  return apiGet(`/api/books/${state.book.book_hash}/chapter/${index}`);
+function fetchChapter(index, withToc = false) {
+  return apiGet(`/api/books/${state.book.book_hash}/chapter/${index}${withToc ? "?toc=1" : ""}`);
 }
 
 /** 把一章的数据做成一个 <section class="chapter"> 区块。 */
@@ -1114,11 +1212,6 @@ function makeChapterSection(index, data) {
   const sec = document.createElement("section");
   sec.className = "chapter";
   sec.dataset.chapter = String(index);
-
-  const divider = document.createElement("div");
-  divider.className = "chapter-divider";
-  divider.textContent =
-    (state.chapters[index] && state.chapters[index].title) || `第 ${index + 1} 章`;
 
   const inner = document.createElement("div");
   inner.className = "inner";
@@ -1160,7 +1253,7 @@ function makeChapterSection(index, data) {
     span.dataset.orig = span.textContent;
   });
 
-  sec.append(divider, inner);
+  sec.appendChild(inner);
 
   // 单章阅读的章末翻页条：平时由 CSS 隐藏，开启单章阅读才显示。
   // 读完这一章点「下一章」才跳；「上一章」同理（目录也能跳）。
@@ -1191,7 +1284,10 @@ function makeChapterSection(index, data) {
   // 缓存该章的中文与划线，再按当前模式渲染一遍
   state.chapterTranslations[index] = data.translations || {};
   state.chapterHighlights[index] = data.highlights || [];
-  rerenderSection(sec); // 统一入口：按当前显示模式渲染（含对照译文块）
+  if (state.langMode !== "en" || state.chapterHighlights[index].length ||
+      inner.querySelector(".exam-cloze, .exam-bank-row, .exam-blank, .exam-q")) {
+    rerenderSection(sec);
+  }
 
   return sec;
 }
@@ -1201,48 +1297,83 @@ function chapterSection(index) {
   return readerContent.querySelector(`section.chapter[data-chapter="${index}"]`);
 }
 
-/** 在正文末尾追加下一章。 */
-async function appendChapter(index) {
-  if (index > state.chapters.length - 1) return false;
-  readerContent.appendChild(makeChapterSection(index, await fetchChapter(index)));
-  state.loadedTo = index;
-  // 对照模式下，新加载的章节若没译文则按需补翻
-  if (state.langMode === "dual") ensureChapterTranslated(index);
-  // 对照/中文模式下，本章图片里的英文也一起翻译（中文小字叠在英文下方）
-  if (state.langMode !== "en") processChapterImages(chapterSection(index));
-  return true;
-}
-
-/** 在正文开头插入上一章，并修正滚动位置（否则画面会“跳”一下）。 */
-async function prependChapter(index) {
-  if (index < 0) return false;
-  const heightBefore = readerContent.scrollHeight;
-  const topBefore = readerContent.scrollTop;
-  readerContent.insertBefore(makeChapterSection(index, await fetchChapter(index)),
-                             readerContent.firstChild);
-  state.loadedFrom = index;
-  readerContent.scrollTop = topBefore + (readerContent.scrollHeight - heightBefore);
-  // 对照模式下，新加载的章节若没译文则按需补翻
-  if (state.langMode === "dual") ensureChapterTranslated(index);
-  if (state.langMode !== "en") processChapterImages(chapterSection(index));
-  return true;
-}
-
-/** 清空正文区，从某一章重新开始（打开书 / 点目录跳转时用）。 */
-async function resetToChapter(index) {
-  stopTts(); // 跳章后原来的朗读内容已经不在正文里了，先停掉（打开书时这里本来就是停着的）
-  const sec = makeChapterSection(index, await fetchChapter(index)); // 先拿到数据再清空
-  readerContent.innerHTML = "";
-  readerContent.appendChild(sec);
-  state.loadedFrom = index;
-  state.loadedTo = index;
-  state.chapterIndex = index;
-  readerContent.scrollTop = 0;
-  updateCurrentChapterUI();
-  autoLoadAdjacent(); // 万一一章填不满屏幕，继续补下一章
-  // 对照模式下，先把当前这一章按需翻好
+function afterChapterLoaded(index, sec) {
   if (state.langMode === "dual") ensureChapterTranslated(index);
   if (state.langMode !== "en") processChapterImages(sec);
+}
+
+// 只移除远离视口的章节。短章、选区、朗读和正在翻译的章节保留至安全时再回收。
+function trimChapters(fromStart) {
+  const view = readerContent.getBoundingClientRect();
+  while (readerContent.childElementCount > 7) {
+    const sec = fromStart ? readerContent.firstElementChild : readerContent.lastElementChild;
+    const ci = Number(sec.dataset.chapter);
+    const rect = sec.getBoundingClientRect();
+    if (fromStart ? rect.bottom >= view.top - PRELOAD_MARGIN : rect.top <= view.bottom + PRELOAD_MARGIN) break;
+    if ((tts.active && tts.chapter === ci) || state.translateInFlight.has(ci) ||
+        window.getSelection()?.containsNode(sec, true)) break;
+    const before = readerContent.scrollHeight;
+    sec.querySelectorAll(".img-zh-wrap").forEach(el => imageObserver?.unobserve(el));
+    sec.remove();
+    delete state.chapterTranslations[ci];
+    delete state.chapterHighlights[ci];
+    if (fromStart) {
+      state.loadedFrom++;
+      readerContent.scrollTop -= before - readerContent.scrollHeight;
+    } else state.loadedTo--;
+  }
+}
+
+async function insertChapter(index, prepend) {
+  if (index < 0 || index >= state.chapters.length) return false;
+  const request = chapterRequest;
+  const data = await fetchChapter(index);
+  if (request !== chapterRequest || pendingChapter || chapterSection(index)) return false;
+  const sec = makeChapterSection(index, data);
+  if (prepend) {
+    const before = readerContent.scrollHeight;
+    readerContent.prepend(sec);
+    state.loadedFrom = index;
+    readerContent.scrollTop += readerContent.scrollHeight - before;
+  } else {
+    readerContent.append(sec);
+    state.loadedTo = index;
+  }
+  trimChapters(!prepend);
+  afterChapterLoaded(index, sec);
+  return true;
+}
+
+async function resetToChapter(index, withToc = false) {
+  if (!state.book) return false;
+  stopTts();
+  cancelRestore();
+  const request = ++chapterRequest;
+  pendingChapter = true;
+  loadingAdjacent = false;
+  try {
+    const data = await fetchChapter(index, withToc);
+    if (request !== chapterRequest) return false;
+    if (withToc) {
+      const chapters = data.chapters || await apiGet(`/api/books/${state.book.book_hash}/chapters`);
+      if (request !== chapterRequest) return false;
+      state.chapters = chapters;
+    }
+    releaseImages();
+    state.chapterTranslations = {};
+    state.chapterHighlights = {};
+    const sec = makeChapterSection(index, data);
+    readerContent.replaceChildren(sec);
+    state.loadedFrom = state.loadedTo = state.chapterIndex = index;
+    readerContent.scrollTop = 0;
+    pendingChapter = false;
+    updateCurrentChapterUI();
+    afterChapterLoaded(index, sec);
+    autoLoadAdjacent();
+    return true;
+  } finally {
+    if (request === chapterRequest) pendingChapter = false;
+  }
 }
 
 /** 单章阅读：点章末「上一章 / 下一章」再跳（带防连点，避免快速点击加载两章）。 */
@@ -1287,7 +1418,8 @@ let loadingAdjacent = false;
 async function autoLoadAdjacent() {
   // 单章阅读：正文只装当前这一章，绝不自动补前后章
   // （否则「对照」模式会顺手把下一章也翻译了，既花钱又容易翻到用户还没看的内容）
-  if (state.singleChapter || loadingAdjacent || !state.book) return;
+  if (state.singleChapter || loadingAdjacent || pendingChapter || !state.book || !readerContent.firstElementChild) return;
+  const request = chapterRequest;
 
   const nearBottom = readerContent.scrollTop + readerContent.clientHeight
     >= readerContent.scrollHeight - PRELOAD_MARGIN;
@@ -1296,26 +1428,28 @@ async function autoLoadAdjacent() {
   try {
     if (nearBottom && state.loadedTo < state.chapters.length - 1) {
       loadingAdjacent = true;
-      await appendChapter(state.loadedTo + 1);
+      await insertChapter(state.loadedTo + 1, false);
     } else if (nearTop && state.loadedFrom > 0) {
       loadingAdjacent = true;
-      await prependChapter(state.loadedFrom - 1);
+      await insertChapter(state.loadedFrom - 1, true);
     } else {
       return; // 不需要再加载
     }
   } catch (err) {
     return; // 加载失败不要打断阅读，下次滚动会再试
   } finally {
-    loadingAdjacent = false;
+    if (request === chapterRequest) loadingAdjacent = false;
   }
-
+  if (request !== chapterRequest) return;
   updateCurrentChapterUI();
   autoLoadAdjacent(); // 内容还不够填满屏幕 → 继续加载下一章
 }
 
 /** 滚动事件。 */
 function onReaderScroll() {
+  if (!state.book || pendingChapter || !readerContent.firstElementChild) return;
   updateCurrentChapterUI();
+  queueProgressSave(state.book.book_hash, state.chapterIndex);
   autoLoadAdjacent();
   hideSelToolbar(); // 滚动时收起浮出的操作栏，免得它停在原地
   hideNoteBubble(); // 注释气泡也随滚动收起（角标已经不在原位了）
@@ -1338,7 +1472,8 @@ function updateCurrentChapterUI() {
   const ci = parseInt(cur.dataset.chapter, 10);
   state.chapterIndex = ci;
 
-  readerTitle.textContent = (state.chapters[ci] && state.chapters[ci].title) || state.book.title;
+  const title = state.chapters[ci]?.title || state.book.title;
+  if (readerTitle.textContent !== title) readerTitle.textContent = title;
 
   // 只在章节真的变了才写，避免每滚动一次就写一次 localStorage（滚动掉帧的老原因）
   if (ci !== state.lastSavedChapter) {
@@ -1349,7 +1484,7 @@ function updateCurrentChapterUI() {
 }
 
 // 阅读进度落库（供云端同步 / 换设备续读）。
-// 防抖 1.5 秒：连续滚动时只在停下来的那一刻发一次请求。
+// 防抖 0.8 秒：连续滚动时只在停下来的那一刻发一次请求。
 //
 // 以前只存"第几章"，而且是"章节变了才存"：
 //   · 在一章里读半小时，一个字都没记；
@@ -1360,7 +1495,7 @@ let progressSaveTimer = null;
 /** 当前阅读位置：屏幕上沿附近落在哪一段 / 哪一章。 */
 function currentAnchor() {
   const box = readerContent.getBoundingClientRect();
-  const x = Math.round(box.left + Math.min(160, box.width / 2));
+  const x = Math.round(box.left + box.width / 2);
   // 多试几个高度：段落之间有空隙，单点很可能落在空白上
   for (const dy of [120, 70, 170, 220]) {
     const y = Math.round(box.top + dy);
@@ -1376,14 +1511,11 @@ function currentAnchor() {
     }
   }
   // 兜底：线性找第一个"还没滚出去"的段（只在上面都失败时才走）
-  for (const seg of readerContent.querySelectorAll("span.seg[data-i]")) {
-    if (seg.getBoundingClientRect().bottom > box.top + 60) {
-      const sec = seg.closest("section.chapter");
-      if (sec) {
-        return {
-          chapter_index: parseInt(sec.dataset.chapter, 10),
-          seg_index: parseInt(seg.dataset.i, 10),
-        };
+  for (const sec of readerContent.children) {
+    if (sec.getBoundingClientRect().bottom <= box.top + 60) continue;
+    for (const seg of sec.querySelectorAll("span.seg[data-i]")) {
+      if (seg.getBoundingClientRect().bottom > box.top + 60) {
+        return {chapter_index: Number(sec.dataset.chapter), seg_index: Number(seg.dataset.i)};
       }
     }
   }
@@ -1392,12 +1524,12 @@ function currentAnchor() {
 
 function queueProgressSave(bookHash, chapterIndex) {
   clearTimeout(progressSaveTimer);
-  progressSaveTimer = setTimeout(() => saveProgressNow(bookHash, chapterIndex), 1200);
+  progressSaveTimer = setTimeout(() => saveProgressNow(bookHash, chapterIndex), 800);
 }
 
 /** 立刻把当前进度写回后端（关窗前 / 切后台时调用）。 */
 function saveProgressNow(bookHash, chapterIndex) {
-  if (!bookHash) return;
+  if (!bookHash || state.book?.book_hash !== bookHash || !readerContent.firstElementChild) return;
   const anchor = currentAnchor();
   const max = readerContent.scrollHeight - readerContent.clientHeight;
   const percent = max > 0 ? Math.min(1, Math.max(0, readerContent.scrollTop / max)) : 0;
@@ -1411,7 +1543,15 @@ function saveProgressNow(bookHash, chapterIndex) {
   }
   // 没取到锚点时**不要**带 seg_index 字段：
   // 后端收到 null 会把上一次记下的好位置冲掉。
-  apiPost(`/api/books/${bookHash}/progress`, body).catch(() => {});
+  const prev = progressCache[bookHash];
+  if (prev && prev.chapter_index === body.chapter_index && body.seg_index === undefined) {
+    body.seg_index = prev.seg_index;
+  }
+  progressCache[bookHash] = body;
+  fetch(`/api/books/${bookHash}/progress`, {
+    method: "POST", keepalive: true, headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body),
+  }).catch(() => {});
 }
 
 /** 跳到某一章的某一段（恢复到上次读到的地方）。 */
@@ -1426,17 +1566,6 @@ function scrollToSeg(segIndex) {
   return true;
 }
 
-// 滚动停一下就记一次位置（不再依赖"章节有没有变"）
-let anchorTimer = null;
-readerContent.addEventListener("scroll", () => {
-  clearTimeout(anchorTimer);
-  anchorTimer = setTimeout(() => {
-    if (!state.book) return;
-    state.lastSavedChapter = state.chapterIndex;
-    saveProgressNow(state.book.book_hash, state.chapterIndex);
-  }, 800);
-}, { passive: true });
-
 // 切后台 / 关窗口时补一次，避免"读了半天没存上"
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden" && state.book) {
@@ -1444,7 +1573,9 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 window.addEventListener("pagehide", () => {
-  if (state.book) saveProgressNow(state.book.book_hash, state.chapterIndex);
+  if (document.visibilityState !== "hidden" && state.book) {
+    saveProgressNow(state.book.book_hash, state.chapterIndex);
+  }
 });
 
 /* ---- 沉浸式顶部栏：平时隐藏，鼠标移到窗口最顶部才滑出 + 「更多」菜单 + 全屏按钮 ---- */
@@ -1723,14 +1854,12 @@ document.addEventListener("fullscreenchange", () => {
 
 /** 返回书架。 */
 $("btn-back").onclick = () => {
-  stopPolling();
-  stopReadTimer(); // 停止计时并补交零头，书架上的时长才是最新的
+  leaveBook();
   setMoreMenu(false);
   clearTimeout(chromeShowTimer);
   chromeGrace = false;
   readerView.classList.remove("chrome-hidden");
   closeFloatPanels(); // 阅读器里开着的笔记 / 词典浮窗一并收掉（并排模式下顶栏是点得到的）
-  state.book = null;
   showView("shelf");
   loadBooks(); // 返回时刷新一下进度显示
 };
@@ -2336,7 +2465,7 @@ function renderSegText(span) {
   const blankRanges = examBlankRanges(span, text);
 
   if (!markRanges.length && !blankRanges.length) {
-    span.textContent = text;
+    if (span.childElementCount || span.textContent !== text) span.textContent = text;
     return;
   }
   span.innerHTML = buildSegHtml(text, markRanges, blankRanges);
@@ -2493,6 +2622,16 @@ function updateImageZhVisibility() {
     "img-zh-on", state.langMode !== "en" && !state.isZh);
 }
 
+const imageObserver = window.ResizeObserver && new ResizeObserver(entries => {
+  for (const {target} of entries) if (target.isConnected) layoutImageZhLabels(target);
+});
+
+function releaseImages() {
+  imageObserver?.disconnect();
+  for (const queued of imgZhQueue.splice(0)) queued.cancel();
+  imgZhCache.clear();
+}
+
 function imgZhFetch(src) {
   if (!imgZhCache.has(src)) {
     imgZhCache.set(src, new Promise((resolve, reject) => {
@@ -2510,6 +2649,7 @@ function imgZhFetch(src) {
           if (next) next();
         }
       };
+      run.cancel = () => resolve([]);
       if (imgZhRunning < 2) run(); else imgZhQueue.push(run);
     }));
   }
@@ -2525,7 +2665,7 @@ function processChapterImages(root) {
     if (!/^\/static\/books\/[0-9a-fA-F]+\/assets\//.test(src)) return;
     if (img.dataset.imgZh) return; // 已处理/处理中/失败过，本页不再重复
     const start = () => {
-      if (img.dataset.imgZh) return;
+      if (img.dataset.imgZh || !img.isConnected || state.langMode === "en") return;
       // 小图标/装饰图跳过：自然宽太小的不可能有可读的图表文字
       if (img.naturalWidth && img.naturalWidth < 200) {
         img.dataset.imgZh = "skip";
@@ -2534,7 +2674,7 @@ function processChapterImages(root) {
       img.dataset.imgZh = "pending";
       imgZhFetch(src).then((items) => {
         img.dataset.imgZh = "done";
-        if (items.length) renderImageZh(img, items);
+        if (img.isConnected && items.length) renderImageZh(img, items);
       }).catch((err) => {
         img.dataset.imgZh = "failed";
         console.warn("图片翻译失败，已跳过：", src, err.message);
@@ -2810,7 +2950,7 @@ function renderImageZh(img, items) {
 
   if (!wrap.dataset.imgZhObserved && window.ResizeObserver) {
     wrap.dataset.imgZhObserved = "1";
-    new ResizeObserver(() => layoutImageZhLabels(wrap)).observe(wrap);
+    imageObserver.observe(wrap);
   }
 }
 
@@ -2838,7 +2978,9 @@ function layoutImageZhLabels(wrap) {
 $("btn-translate-book").onclick = async () => {
   if (!state.book) return;
   try {
+    const session = readingSession;
     const progress = await apiPost(`/api/books/${state.book.book_hash}/translate`, {});
+    if (session !== readingSession) return;
     renderTranslateProgress(progress);
     startPolling();
   } catch (err) {
@@ -2870,28 +3012,34 @@ function renderTranslateProgress(p) {
 /** 开始轮询翻译进度。 */
 function startPolling() {
   stopPolling();
-  state.pollTimer = setInterval(async () => {
+  const session = readingSession;
+  const poll = async () => {
     if (!state.book) return stopPolling();
     try {
       const p = await apiGet(`/api/books/${state.book.book_hash}/translate/progress`);
+      if (session !== readingSession) return;
       renderTranslateProgress(p);
       if (p.status !== "running") {
         stopPolling();
         if (p.status === "done" || p.status === "cancelled") {
           // 翻译结束：重新拉取已加载章节的中文，让开关立即可用
           await reloadLoadedChapters();
-          setTimeout(() => (translateBar.hidden = true), 1500);
+          setTimeout(() => {
+            if (session === readingSession && !state.pollTimer) translateBar.hidden = true;
+          }, 1500);
         }
         if (p.status === "error") toast(p.message || "翻译出错");
       }
+      else state.pollTimer = setTimeout(poll, 1500);
     } catch (err) {
-      stopPolling();
+      if (session === readingSession) stopPolling();
     }
-  }, 1500);
+  };
+  state.pollTimer = setTimeout(poll, 1500);
 }
 
 function stopPolling() {
-  if (state.pollTimer) clearInterval(state.pollTimer);
+  if (state.pollTimer) clearTimeout(state.pollTimer);
   state.pollTimer = null;
 }
 
@@ -2903,6 +3051,7 @@ async function reloadLoadedChapters() {
     const ci = parseInt(sec.dataset.chapter, 10);
     try {
       const data = await fetchChapter(ci);
+      if (!sec.isConnected) return;
       state.chapterTranslations[ci] = data.translations || {};
       state.chapterHighlights[ci] = data.highlights || [];
       rerenderKeepingPosition(() => rerenderSection(sec));
@@ -2914,10 +3063,11 @@ async function reloadLoadedChapters() {
 
 /** 进入书时检查一下历史翻译进度（决定是否提示）。 */
 async function refreshTranslateState() {
+  const session = readingSession;
   if (!state.book || state.isZh) return; // 中文书没有翻译概念
   try {
     const p = await apiGet(`/api/books/${state.book.book_hash}/translate/progress`);
-    if (p.status === "running") {
+    if (session === readingSession && p.status === "running") {
       renderTranslateProgress(p);
       startPolling();
     }
@@ -2950,12 +3100,14 @@ async function ensureChapterTranslated(ci) {
   if (state.translateInFlight.has(ci) || state.translateAttempted.has(ci)) return;
   if (!chapterNeedsTranslation(ci)) return;
 
-  state.translateInFlight.add(ci);
+  const inFlight = state.translateInFlight;
+  inFlight.add(ci);
   state.translateAttempted.add(ci);
   toast("正在翻译本章…");
   try {
     const data = await apiPost(
       `/api/books/${state.book.book_hash}/chapter/${ci}/translate`, {});
+    if (inFlight !== state.translateInFlight || !chapterSection(ci)) return;
     state.chapterTranslations[ci] = data.translations || {};
     state.chapterHighlights[ci] = Array.isArray(data.highlights) ? data.highlights : [];
     const sec = chapterSection(ci);
@@ -2964,7 +3116,7 @@ async function ensureChapterTranslated(ci) {
   } catch (err) {
     toast(err.message);
   } finally {
-    state.translateInFlight.delete(ci);
+    inFlight.delete(ci);
   }
 }
 
@@ -2976,6 +3128,7 @@ async function ensureLoadedChaptersTranslated() {
   const secs = Array.from(readerContent.querySelectorAll("section.chapter"));
   for (const sec of secs) {
     const ci = parseInt(sec.dataset.chapter, 10);
+    if (!sec.isConnected) return;
     await ensureChapterTranslated(ci);
   }
 }
@@ -3150,6 +3303,7 @@ async function highlightSelection() {
     };
   }
 
+  const session = readingSession;
   let saved = 0;
   let lastError = "";
   for (const span of spans) {
@@ -3169,8 +3323,11 @@ async function highlightSelection() {
 
     const picked = orig.slice(start, end);
 
+    if (session !== readingSession || !span.isConnected) break;
     if (!Array.isArray(state.chapterHighlights[ci])) state.chapterHighlights[ci] = [];
-    state.chapterHighlights[ci].push({ seg_index: i, start, end });
+    const highlight = { seg_index: i, start, end };
+    const highlights = state.chapterHighlights[ci];
+    highlights.push(highlight);
     renderSegText(span);
 
     try {
@@ -3180,10 +3337,13 @@ async function highlightSelection() {
       });
       saved += 1;
     } catch (err) {
+      highlights.splice(highlights.indexOf(highlight), 1);
+      if (span.isConnected) renderSegText(span);
       lastError = err.message || String(err);
     }
   }
 
+  if (saved && lastError) return { ok: false, reason: "部分划线未保存：" + lastError };
   if (saved > 0) return { ok: true, saved };
   if (lastError) return { ok: false, reason: "保存失败：" + lastError };
   return { ok: false, reason: "没选中可划线的文字，请重新拖选" };
@@ -3640,9 +3800,14 @@ $("btn-toc").onclick = () => {
     const li = document.createElement("li");
     li.textContent = ch.title;
     if (ch.index === state.chapterIndex) li.classList.add("current");
+    li.tabIndex = 0;
+    li.setAttribute("role", "button");
+    li.onkeydown = e => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); li.click(); }
+    };
     li.onclick = () => {
       $("toc-modal").hidden = true;
-      resetToChapter(ch.index);
+      jumpToChapter(ch.index);
     };
     ul.appendChild(li);
   });
@@ -3650,9 +3815,23 @@ $("btn-toc").onclick = () => {
 };
 
 /** 打开设置面板（阅读器顶栏的「设置」和书架页的「设置」共用）。 */
+function selectPane(name) {
+  document.querySelectorAll(".setting-nav button").forEach(btn => {
+    const active = name === btn.dataset.pane;
+    btn.setAttribute("aria-pressed", String(active));
+    $("pane-" + btn.dataset.pane).hidden = !active;
+  });
+}
+document.querySelectorAll(".setting-nav button").forEach(btn => {
+  btn.onclick = () => selectPane(btn.dataset.pane);
+});
+$("lookup-save")?.addEventListener("click", () => $("llm-save").click());
+
 function openSettings() {
+  selectPane("reading");
   $("font-value").textContent = currentFontSize;
   $("settings-modal").hidden = false;
+  document.querySelector(".setting-nav button")?.focus();
   loadLlmSettings(); // 把当前的大模型配置读回来填进表单
 }
 $("btn-settings").onclick = openSettings;
@@ -3687,6 +3866,7 @@ function queuePref(key, value) {
 
 /** 启动 / 同步后从后端恢复偏好：换设备、清了缓存也能还原。 */
 async function restorePrefs() {
+  const revision = paletteSaving ? -1 : paletteRevision;
   let prefs;
   try {
     prefs = await apiGet("/api/prefs");
@@ -3700,6 +3880,10 @@ async function restorePrefs() {
 
   prefsRestoring = true;
   try {
+    if (revision === paletteRevision && !paletteSaving && prefs.palette && prefs.palette !== document.body.dataset.palette) {
+      applyPalette(prefs.palette);
+      syncWindowTheme(currentTheme);
+    }
     if (Number.isFinite(nextFont) && nextFont !== currentFontSize) {
       applyFontSize(nextFont);
     }
@@ -3727,6 +3911,42 @@ function applyFontSize(size) {
 $("font-plus").onclick = () => applyFontSize(currentFontSize + 1);
 $("font-minus").onclick = () => applyFontSize(currentFontSize - 1);
 
+// 配色与深浅模式独立。首屏读取数据库，用户连续点选时按顺序写入。
+const paletteChoices = [...document.querySelectorAll('input[name="palette"]')];
+let paletteRevision = 0;
+let paletteSaving = false;
+function applyPalette(value) {
+  const selected = paletteChoices.find(el => el.value === value) || paletteChoices[0];
+  if (!selected) return;
+  selected.checked = true;
+  document.body.dataset.palette = selected.value;
+}
+async function savePalette() {
+  paletteRevision++;
+  if (paletteSaving) return;
+  paletteSaving = true;
+  try {
+    let revision;
+    do {
+      revision = paletteRevision;
+      try {
+        await apiPost("/api/prefs", {palette: document.body.dataset.palette});
+      } catch (err) {
+        if (revision === paletteRevision) toast("未能保存配色，请重试");
+      }
+    } while (revision !== paletteRevision);
+  } finally {
+    paletteSaving = false;
+  }
+}
+applyPalette(document.body.dataset.palette);
+paletteChoices.forEach(el => el.addEventListener("change", () => {
+  if (!el.checked) return;
+  applyPalette(el.value);
+  syncWindowTheme(currentTheme);
+  savePalette();
+}));
+
 // ---- 主题 ----
 // 主题的真正来源是 config.ini（首屏由后端直接渲染，重启后不丢、也不会先闪白）。
 // localStorage 只作为快速缓存；桌面窗口的标题栏由 pywebview 的 Python 侧同步改色。
@@ -3739,7 +3959,7 @@ function syncWindowTheme(theme) {
   const api = window.pywebview && window.pywebview.api;
   if (!api || typeof api.set_theme !== "function") return;
   try {
-    api.set_theme(theme);
+    api.set_theme(theme, getComputedStyle(document.body).getPropertyValue("--bg").trim());
   } catch (err) {
     /* 标题栏改色失败不影响阅读 */
   }
@@ -3820,7 +4040,9 @@ function applyLlmEngine(engine) {
 }
 
 /** 读本地模型清单（装了哪个模型 / 服务在不在跑）。 */
+let localStatusTimer;
 async function loadLocalInfo() {
+  clearTimeout(localStatusTimer);
   try {
     localInfo = await apiGet("/api/local-llm");
   } catch (err) {
@@ -3846,22 +4068,35 @@ async function loadLocalInfo() {
     return;
   }
 
+  const idle = $("llm-idle");
+  if (idle && !idle.dataset.edited) idle.value = String(localInfo.idle_minutes ?? 0);
+  $("llm-local-hint").textContent = "保存并重启阅读器后生效。休眠后首次翻译需等待几秒。";
   sel.disabled = false;
   // 已经在跑就不必再显示「启动」按钮（禁用状态看着像坏掉的链接）
-  $("llm-local-start").hidden = !!localInfo.running;
+  $("llm-local-start").hidden = !!(localInfo.running || localInfo.warming);
   $("llm-local-start").disabled = false;
   if (!sel.options.length || !sel.value) {
-    sel.innerHTML = localInfo.models
-      .map((m) => `<option value="${m.file}">${m.label}（${m.size_mb} MB）</option>`)
-      .join("");
+    sel.replaceChildren(...localInfo.models.map(m => new Option(
+      m.label + " · " + (m.size_mb / 1024).toFixed(2) + " GiB", m.file)));
   }
   // 让下拉停在"当前正在用的那个模型"上
   const cur = (localInfo.current_model || "").toLowerCase();
   const hit = localInfo.models.find(
     (m) => m.file.replace(/\.gguf$/i, "").toLowerCase() === cur
   );
-  if (hit) sel.value = hit.file;
+  if (hit && !sel.dataset.edited) sel.value = hit.file;
 
+  if (localInfo.warming) {
+    status.className = "llm-status";
+    status.textContent = "模型加载中…";
+    if (!$("settings-modal").hidden) localStatusTimer = setTimeout(loadLocalInfo, 1200);
+    return;
+  }
+  if (localInfo.sleeping) {
+    status.className = "llm-status";
+    status.textContent = "已休眠 · 翻译时自动唤醒";
+    return;
+  }
   status.className = "llm-status " + (localInfo.running ? "is-on" : "is-off");
   status.innerHTML = localInfo.running
     ? `<i class="dot"></i><b>运行中</b>· 端口 ${localInfo.port}`
@@ -3869,16 +4104,21 @@ async function loadLocalInfo() {
 }
 
 /** 打开设置面板时，把后端当前的配置读回来填进表单。 */
+const localChoices = ["llm-idle", "llm-local-model"].map($).filter(Boolean);
+localChoices.forEach(el => el.addEventListener("change", () => { el.dataset.edited = "1"; }));
 async function loadLlmSettings() {
+  localChoices.forEach(el => { delete el.dataset.edited; });
+  const desktop = !document.documentElement.classList.contains("is-android");
+  const localReady = desktop ? loadLocalInfo() : null;
   let s = null;
   try {
     s = await apiGet("/api/settings");
   } catch (err) {
     s = null;
   }
-  await loadLocalInfo();
+  await localReady;
 
-  const isLocal = !!(s && /127\.0\.0\.1|localhost/.test(s.base_url || ""));
+  const isLocal = desktop && !!(s && /127\.0\.0\.1|localhost/.test(s.base_url || ""));
   applyLlmEngine(isLocal ? "local" : "cloud");
 
   if (!s) return;
@@ -3923,6 +4163,7 @@ function collectLlmSettings() {
   const body = llmEngine === "local"
     ? {
         provider: "local",
+        idle_minutes: $("llm-idle") && localInfo ? Number($("llm-idle").value) : undefined,
         api_key: "local",
         base_url: (localInfo && localInfo.base_url) || "http://127.0.0.1:8080/v1",
         // 模型名用文件名（去掉 .gguf）：llama-server 启动时的 --alias 就是这个
@@ -4007,7 +4248,7 @@ $("llm-save").onclick = async () => {
   try {
     await apiPost("/api/settings", body);
     // 本地模式：如果服务还没起，顺手拉起来，省得用户以为没生效
-    if (llmEngine === "local" && localInfo && !localInfo.running) {
+    if (llmEngine === "local" && localInfo && !localInfo.running && !localInfo.warming) {
       toast("已保存，正在加载本地模型…");
       try {
         await apiPost("/api/local-llm/start", {});
@@ -4017,7 +4258,10 @@ $("llm-save").onclick = async () => {
       }
       await loadLocalInfo();
     } else {
-      toast("已保存，立即生效");
+      const changed = llmEngine === "local" && localInfo &&
+        (body.model !== localInfo.current_model
+          || body.idle_minutes !== localInfo.idle_minutes);
+      toast(changed ? "已保存，重启本地服务后生效" : "已保存，立即生效");
     }
   } catch (err) {
     toast(err.message);
@@ -4220,10 +4464,10 @@ function updateTtsRateBtn() {
 function syncTtsUI() {
   if (tts.active) {
     const label = tts.paused ? "继续" : "暂停";
-    ttsBtn.textContent = label;
+    (ttsBtn.querySelector("span") || ttsBtn).textContent = label;
     ttsPauseBtn.textContent = label;
   } else {
-    ttsBtn.textContent = "朗读";
+    (ttsBtn.querySelector("span") || ttsBtn).textContent = "朗读";
     ttsPauseBtn.textContent = "暂停";
   }
 }
@@ -4611,7 +4855,7 @@ async function ensureTtsChapterLoaded(index, token) {
     if (!loadingAdjacent) {
       loadingAdjacent = true;
       try {
-        await appendChapter(index);
+        await insertChapter(index, false);
       } catch (err) {
         // 偶尔请求慢 / 失败：歇一下再试
         await new Promise((r) => setTimeout(r, 150));
@@ -4909,9 +5153,10 @@ async function jumpToBookLocation(
       await openBook(book);
     }
     // 查的是英文，跳过去看原文最直观（中文书 / 已经是原文 / 对照都不动）
+    if (!state.book || state.book.book_hash !== book.book_hash) return;
     if (!state.isZh && state.langMode === "zh") setLangMode("en");
 
-    await resetToChapter(chapterIndex);
+    if (!await resetToChapter(chapterIndex)) return;
     const sec = chapterSection(chapterIndex);
     if (!sec) return toast("没有找到这一章");
     showBackPanel(origin); // 左下角给一个「返回列表」，方便点下一个词
@@ -5042,6 +5287,11 @@ function renderAccount() {
   // sync_enabled = false：整块收起来（有些用户只在本机用，不想看到账号入口）
   if (cloudState && cloudState.enabled === false) {
     box.hidden = true;
+    const tab = document.querySelector('[data-pane="account"]');
+    if (tab) {
+      tab.hidden = true;
+      if (tab.getAttribute("aria-pressed") === "true") selectPane("reading");
+    }
     return;
   }
   box.hidden = false;
@@ -5170,6 +5420,7 @@ function bindAccountUI() {
 }
 
 /* ============================ 启动 ============================ */
+prefsRestoring = true;
 applyFontSize(currentFontSize);
 
 // 主题：优先用 config.ini 注入的主题（首屏已经是对的）；如果旧版本只在
@@ -5186,6 +5437,7 @@ applyTheme(initialTheme, {
 // 但不动这里的记忆，下次打开英文书还是恢复用户自己的选择。
 savedLangMode = localStorage.getItem("reader:langMode") || "en";
 setLangMode(savedLangMode);
+prefsRestoring = false;
 
 // 恢复上次选的阅读方式（单章阅读 / 连续滚动）
 readerView.classList.toggle("single-chapter", state.singleChapter);
@@ -5196,7 +5448,7 @@ loadBooks();
 // ---- 账号 / 进度 / 偏好：异步补齐，任何一项失败都不影响先读书 ----
 bindAccountUI();
 refreshAccount();
-apiGet("/api/progress")
+const progressReady = apiGet("/api/progress")
   .then((p) => { progressCache = p || {}; })
   .catch(() => {});
 restorePrefs();

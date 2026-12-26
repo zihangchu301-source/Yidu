@@ -22,55 +22,78 @@
   <link rel="icon" type="image/png" href="/static/brand.png?v={{ asset_version }}">
   <!-- ?v=资源版本号 由后端按 style.css / app.js 的修改时间生成：
        改了前端文件后 URL 会变，浏览器一定会加载新版本，
-       彻底避免“改了却看到旧界面、要手动强刷”的老问题（见给AI的项目说明.md） -->
+       彻底避免“改了却看到旧界面、要手动强刷”的老问题 -->
   <link rel="stylesheet" href="/static/style.css?v={{ asset_version }}">
   <!-- 安卓 WebView 专用适配层：只有 <html class="is-android"> 时生效 -->
-  <link rel="stylesheet" href="/static/mobile.css?v={{ asset_version }}">
+  {% if android %}<link rel="stylesheet" href="/static/mobile.css?v={{ asset_version }}">{% endif %}
 </head>
 
 <!-- 默认字号 / 主题由后台 config.ini 注入，存在 data-* 上，app.js 会读取 -->
-<body data-font-size="{{ default_font_size }}" data-theme="{{ default_theme }}">
+<body data-palette="{{ palette }}" data-font-size="{{ default_font_size }}" data-theme="{{ default_theme }}">
 
+{% macro icon(path) -%}
+<svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="{{ path }}"/></svg>
+{%- endmacro %}
 <!-- ==================== 一、书架页 ==================== -->
 <section id="shelf-view" class="view active">
   <header class="shelf-header">
     <div class="shelf-heading">
       <img class="brand-logo" src="/static/brand.png?v={{ asset_version }}"
            alt="" width="30" height="30" title="译读 · 英文阅读器">
-      <h1>我的书架</h1>
-      <span id="shelf-count" class="shelf-count"></span>
+      <strong>译读</strong>
     </div>
     <div class="shelf-tools">
       <!-- 书架页也能直接用：查词典 / 看笔记划线 / 改设置（设置里含翻译模型配置） -->
-      <button id="btn-shelf-dict" class="btn-text">词典</button>
-      <button id="btn-shelf-notes" class="btn-text">笔记</button>
-      <button id="btn-shelf-settings" class="btn-text">设置</button>
-      <button id="btn-shelf-update" class="btn-text" hidden>检查更新</button>
+      <button id="btn-shelf-dict" class="btn-text">{{ icon("M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14") }}<span>词典</span></button>
+      <button id="btn-shelf-notes" class="btn-text">{{ icon("M13 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-7M18 2l4 4-10 10-5 1 1-5zM16 4l4 4") }}<span>笔记</span></button>
+      <button id="btn-shelf-settings" class="btn-text">{{ icon("M3 7h3m5 0h10M3 17h10m5 0h3M11 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0M18 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0") }}<span>设置</span></button>
+      <button id="btn-shelf-update" class="btn-text" hidden>{{ icon("M20 10a8 8 0 1 0-2 8M20 4v6h-6") }}<span>检查更新</span></button>
       <button id="btn-import" class="btn-primary">
-        <span class="btn-import-plus">+</span><span id="btn-import-text">导入 EPUB</span>
+        {{ icon("M5 12h14M12 5v14") }}<span id="btn-import-text">导入 EPUB</span>
       </button>
     </div>
     <!-- 隐藏的文件选择框，点“导入 EPUB”时触发 -->
     <input id="file-input" type="file" accept=".epub" hidden>
   </header>
 
-  <!-- 书库统计条（app.js 渲染：本书 / 划线） -->
-  <div id="shelf-stats" class="shelf-stats" hidden></div>
-
+  <div class="shelf-summary" id="shelf-summary" hidden>
+    <div>
+      <h1>我的书架</h1>
+      <div id="shelf-stats" class="shelf-stats"></div>
+    </div>
+    <div class="shelf-filter">
+      <label class="shelf-search">{{ icon("M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0M16 16l5 5") }}
+        <input type="search" id="shelf-query" placeholder="搜索书名或作者" aria-label="搜索书名或作者">
+      </label>
+      <label class="shelf-sort">{{ icon("M3 6h12M3 12h9M3 18h6M18 10v11m-3-3 3 3 3-3") }}
+        <select id="shelf-order" aria-label="书架排序">
+          <option value="added">最近添加</option>
+          <option value="title">按书名</option>
+          <option value="time">阅读时长</option>
+        </select>
+      </label>
+    </div>
+  </div>
+  <div id="shelf-no-match" role="status" hidden>没有找到匹配的书籍 <button class="btn-text" id="shelf-reset">清除搜索</button></div>
   <div id="book-grid" class="book-grid">
     <!-- 书籍卡片由 app.js 动态生成 -->
   </div>
 
   <!-- 空书架提示（有书时由 app.js 设为 hidden） -->
   <div id="shelf-empty" class="shelf-empty" hidden>
-    <svg viewBox="0 0 24 24" width="44" height="44" aria-hidden="true">
-      <path d="M5 3h11a2 2 0 0 1 2 2v16H7a2 2 0 0 1-2-2V3z"
-            fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
-      <path d="M5 17a2 2 0 0 1 2-2h11"
-            fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+    <svg viewBox="0 0 240 148" width="240" height="148" fill="none" aria-hidden="true">
+      <circle cx="120" cy="71" r="66" fill="var(--tint)"/>
+      <circle cx="147" cy="42" r="17" fill="#d6a668"/>
+      <g stroke="currentColor" stroke-width="2" stroke-linejoin="round">
+        <path d="M26 72q55-12 94 12 39-24 94-12v60q-51-11-94 9-43-20-94-9Z" fill="currentColor"/>
+        <path d="M32 65q45-6 88 19 43-25 88-19v61q-48-6-88 12-40-18-88-12Z" fill="var(--surface)"/>
+        <path d="M40 53q52-1 80 31 28-32 80-31v64q-51-1-80 21-29-22-80-21Z" fill="var(--surface)"/>
+        <path d="M120 84v54M56 73q28 2 47 16M56 87q28 2 47 16M56 101q28 2 47 16M184 73q-28 2-47 16M184 87q-28 2-47 16M184 101q-28 2-47 16" opacity=".5"/>
+      </g>
     </svg>
-    <p class="shelf-empty-title">书架还是空的</p>
-    <p class="shelf-empty-tip">把英文 EPUB 拖到这里，或点右上角「导入 EPUB」</p>
+    <h1 class="shelf-empty-title">把第一本书放上书架</h1>
+    <p class="shelf-empty-tip">{{ "选择设备上的 EPUB 文件" if android else "拖入 EPUB 文件，或从电脑中选择" }}</p>
+    <button id="empty-import" class="btn-primary">选择 EPUB</button>
   </div>
 
   <!-- 拖拽 EPUB 到页面时出现的提示层 -->
@@ -83,7 +106,8 @@
 <section id="reader-view" class="view">
   <!-- 顶部工具栏（沉浸模式下会自动收起，见 style.css 的 .chrome-hidden） -->
   <header class="reader-header">
-    <button id="btn-back" class="btn-icon">返回</button>
+    <button id="btn-back" class="btn-icon">{{ icon("M14 5l-7 7 7 7") }}<span>书架</span></button>
+    <span id="reader-book"></span>
     <span id="reader-title" class="reader-title">书名</span>
     <div class="reader-actions">
       <!-- 显示语言三态开关：原文 / 对照 / 中文
@@ -96,10 +120,10 @@
       <!-- 全文朗读：只给英文书用（中文书由 app.js 隐藏）。
            点一下从当前看到的位置开始，自动一章接一章往下读；
            开始后右下角会浮出「暂停 / 停止 / 语速」控制条（见下面的 #tts-bar）。 -->
-      <button id="btn-tts" class="btn-text" title="从当前看到的位置开始朗读全文">朗读</button>
-      <button id="btn-toc" class="btn-text">目录</button>
+      <button id="btn-tts" class="btn-text" title="从当前看到的位置开始朗读全文">{{ icon("M3 14v-4h4l5-5v14l-5-5zM16 8q4 4 0 8M19 5q7 7 0 14") }}<span>朗读</span></button>
+      <button id="btn-toc" class="btn-text">{{ icon("M8 6h13M8 12h13M8 18h13M3 6h.5M3 12h.5M3 18h.5") }}<span>目录</span></button>
       <!-- 「⋯」更多：把低频按钮（全文翻译 / 笔记·划线 / 设置 / 沉浸）收进下拉菜单，顶部栏更干净 -->
-      <button id="btn-more" class="btn-text btn-more" title="更多">⋯</button>
+      <button id="btn-more" class="btn-text btn-more" aria-label="更多" title="更多">⋯</button>
     </div>
   </header>
 
@@ -191,15 +215,23 @@
   </div>
 </div>
 
-<div id="settings-modal" class="modal" hidden>
+<div id="settings-modal" class="modal" role="dialog" aria-modal="true" aria-label="设置" hidden>
   <div class="modal-box">
-    <div class="modal-head"><span>阅读设置</span><button class="modal-close">关闭</button></div>
+    <div class="modal-head"><span>设置</span><button class="modal-close" aria-label="关闭设置">{{ icon("M6 6l12 12M6 18 18 6") }}</button></div>
+    <nav class="setting-nav" aria-label="设置分类">
+      <button data-pane="reading" aria-pressed="true">阅读</button>
+      <button data-pane="llm">翻译</button>
+      <button data-pane="lookup">词典</button>
+      <button data-pane="account">同步</button>
+    </nav>
+    <section id="pane-reading">
+    <div class="type-sample"><span>The first light fell across the page.</span><br><small>晨光落在书页上。</small></div>
     <div class="setting-row">
       <span>字号</span>
       <div class="setting-controls">
-        <button id="font-minus" class="btn-text">A-</button>
+        <button id="font-minus" aria-label="减小字号" class="btn-text">A-</button>
         <span id="font-value">19</span>
-        <button id="font-plus" class="btn-text">A+</button>
+        <button id="font-plus" aria-label="增大字号" class="btn-text">A+</button>
       </div>
     </div>
     <div class="setting-row">
@@ -220,21 +252,31 @@
       </div>
     </div>
 
+    <fieldset class="palette-set">
+      <legend>配色</legend>
+      <div class="palette-list">
+        <label style="--swatch: #abcafa"><input type="radio" name="palette" value="blue"><span>雾蓝</span></label>
+        <label style="--swatch: #c0c1c7"><input type="radio" name="palette" value="graphite"><span>石墨</span></label>
+        <label style="--swatch: #e7c8a2"><input type="radio" name="palette" value="sand"><span>杏仁</span></label>
+        <label style="--swatch: #d0bcf5"><input type="radio" name="palette" value="iris"><span>藤紫</span></label>
+        <label style="--swatch: #f4bdce"><input type="radio" name="palette" value="rose"><span>浅玫</span></label>
+      </div>
+    </fieldset>
+    </section>
     <!-- ---- 账号与云端同步（没配置 [cloud] 时只显示一句提示，不影响本地功能）---- -->
-    <div class="setting-section">账号与同步</div>
+    <section id="pane-account" hidden>
     <div id="account-box" class="account-box">
       <div id="account-unconfigured" hidden>
         <p class="setting-hint">
-          这台设备还没连上云端。<b>正常情况下不用管这一块</b> —— 升级到最新版会自动带出地址和密钥。
-          只有拿到的安装包是「干净版」时才需要手动填下面两项。
+          如需跨设备同步，填写云端地址和公开密钥。
         </p>
         <div class="setting-row">
-          <span>云端地址</span>
+          <label for="cloud-url">云端地址</label>
           <input id="cloud-url" class="setting-input" type="url"
                  placeholder="https://xxxx.supabase.co" autocomplete="off">
         </div>
         <div class="setting-row">
-          <span>anon key</span>
+          <label for="cloud-key">anon key</label>
           <input id="cloud-key" class="setting-input" type="password"
                  placeholder="一长串字母，eyJ 开头" autocomplete="off">
         </div>
@@ -250,17 +292,17 @@
           登录后，书库、阅读进度、笔记划线、查词记录会跟着账号走 —— 换手机不用重新导书，也不用再翻到上次那一页。
         </p>
         <div class="setting-row">
-          <span>邮箱</span>
+          <label for="account-email">邮箱</label>
           <input id="account-email" class="setting-input" type="email"
                  placeholder="you@example.com" autocomplete="username">
         </div>
         <div class="setting-row">
-          <span>密码</span>
+          <label for="account-password">密码</label>
           <input id="account-password" class="setting-input" type="password"
                  placeholder="至少 6 位" autocomplete="current-password">
         </div>
         <p id="account-msg" class="setting-hint account-msg"></p>
-        <p class="setting-hint">还没有账号就点「注册新账号」；邮箱只要你能记住就行，不需要真的能收信。</p>
+        <p class="setting-hint">使用自己的邮箱注册或登录。</p>
         <div class="setting-actions">
           <button id="account-register" class="btn-text">注册新账号</button>
           <button id="account-login" class="btn-primary">登录</button>
@@ -274,7 +316,7 @@
             <span id="account-email-shown" class="account-email">—</span>
           </div>
         </div>
-        <p class="setting-hint">登录成功后会自动同步一次，不用再点按钮。想立刻对齐就点「立即同步」。</p>
+        <p class="setting-hint">登录后会自动同步。</p>
         <p id="account-sync-msg" class="setting-hint account-msg"></p>
         <div class="setting-actions">
           <button id="account-logout" class="btn-text">退出登录</button>
@@ -284,8 +326,9 @@
     </div>
 
     <!-- ---- 翻译模型：云端 / 本地切换（保存后写进 config.ini 并立即生效）---- -->
-    <div class="setting-section">翻译模型</div>
-    <div class="setting-row">
+    </section>
+    <section id="pane-llm" hidden>
+    <div class="setting-row"{% if android %} hidden{% endif %}>
       <span>引擎</span>
       <div class="seg-ctl" id="llm-engine" role="tablist">
         <button type="button" data-engine="cloud" class="active">云端 API</button>
@@ -296,7 +339,7 @@
     <!-- 云端 -->
     <div id="llm-cloud">
       <div class="setting-row">
-        <span>厂商</span>
+        <label for="llm-provider">厂商</label>
         <select id="llm-provider" class="setting-input setting-input-sm">
           <option value="deepseek">DeepSeek</option>
           <option value="openai">OpenAI</option>
@@ -307,28 +350,36 @@
         </select>
       </div>
       <div class="setting-row">
-        <span>API Key</span>
+        <label for="llm-api-key">API Key</label>
         <input id="llm-api-key" class="setting-input" type="password"
                placeholder="填你的 API Key" autocomplete="off">
       </div>
       <div class="setting-row">
-        <span>Base URL</span>
+        <label for="llm-base-url">Base URL</label>
         <input id="llm-base-url" class="setting-input"
                placeholder="https://…/v1" autocomplete="off">
       </div>
       <div class="setting-row">
-        <span>模型名</span>
+        <label for="llm-model">模型名</label>
         <input id="llm-model" class="setting-input"
                placeholder="deepseek-chat" autocomplete="off">
       </div>
-      <p class="setting-hint" id="llm-cloud-hint">选「厂商」会自动填好地址和模型名（也可以手动改）。保存后写进 config.ini，立即生效、不用重启。</p>
+      <p class="setting-hint" id="llm-cloud-hint">选择厂商后可修改地址和模型名。</p>
     </div>
 
     <!-- 本地 -->
     <div id="llm-local" hidden>
       <div class="setting-row">
-        <span>模型</span>
+        <label for="llm-local-model">模型</label>
         <select id="llm-local-model" class="setting-input setting-input-sm"></select>
+      </div>
+      <div class="setting-row">
+        <label for="llm-idle">空闲释放显存</label>
+        <select id="llm-idle" class="setting-input setting-input-sm" aria-describedby="llm-local-hint">
+          {% for minutes in idle_options %}
+          <option value="{{ minutes }}">{{ (minutes|string ~ " 分钟后") if minutes else "从不" }}</option>
+          {% endfor %}
+        </select>
       </div>
       <div class="setting-row">
         <span>服务状态</span>
@@ -339,8 +390,7 @@
         <span class="setting-value" id="llm-local-url">http://127.0.0.1:8080/v1</span>
       </div>
       <p class="setting-hint" id="llm-local-hint">
-        本地模型跑在自己电脑上：<b>不联网、不花钱、不占 API 额度</b>。
-        打开软件时自动加载（约 8 秒），关闭软件自动退出。
+        在本机运行，不消耗云端 API 额度。
       </p>
       <div class="setting-actions" style="padding: 6px 20px 0">
         <button id="llm-local-start" class="btn-text">启动本地服务</button>
@@ -352,9 +402,10 @@
     </div>
 
     <!-- ---- 查词（词典）：和全文翻译分开，默认走云端才有音标/词性 ---- -->
-    <div class="setting-section">查词（词典）</div>
+    </section>
+    <section id="pane-lookup" hidden>
     <div class="setting-row">
-      <span>查词引擎</span>
+      <label for="lookup-engine">查词引擎</label>
       <select id="lookup-engine" class="setting-input setting-input-sm">
         <option value="cloud">云端（有音标、词性）</option>
         <option value="same">跟随翻译引擎</option>
@@ -362,7 +413,7 @@
     </div>
     <div id="lookup-cloud">
       <div class="setting-row">
-        <span>厂商</span>
+        <label for="lookup-provider">厂商</label>
         <select id="lookup-provider" class="setting-input setting-input-sm">
           <option value="deepseek">DeepSeek</option>
           <option value="openai">OpenAI</option>
@@ -373,17 +424,17 @@
         </select>
       </div>
       <div class="setting-row">
-        <span>API Key</span>
+        <label for="lookup-api-key">API Key</label>
         <input id="lookup-api-key" class="setting-input" type="password"
                placeholder="填查词用的 API Key" autocomplete="off">
       </div>
       <div class="setting-row">
-        <span>Base URL</span>
+        <label for="lookup-base-url">Base URL</label>
         <input id="lookup-base-url" class="setting-input"
                placeholder="https://…/v1" autocomplete="off">
       </div>
       <div class="setting-row">
-        <span>模型名</span>
+        <label for="lookup-model">模型名</label>
         <input id="lookup-model" class="setting-input"
                placeholder="deepseek-chat" autocomplete="off">
       </div>
@@ -392,10 +443,10 @@
       </div>
     </div>
     <p class="setting-hint">
-      点词查词典走这里，<b>和上面「全文翻译」用的引擎互不影响</b>。
-      全文翻译用本地模型（快、免费）时，查词仍走云端，才有音标、词性和例句；
-      选「跟随翻译引擎」则本地模型只会给一句译文。
+      云端词典提供音标、词性和例句。本地翻译模型仅返回译文。
     </p>
+    <div class="setting-actions"><button id="lookup-save" class="btn-primary">保存</button></div>
+    </section>
   </div>
 </div>
 
@@ -626,10 +677,10 @@
 </div>
 
 <!-- 轻提示 -->
-<div id="toast" class="toast" hidden></div>
+<div id="toast" role="status" class="toast" hidden></div>
 
 <script src="/static/app.js?v={{ asset_version }}"></script>
 <!-- 触摸交互补丁，必须在 app.js 之后 -->
-<script src="/static/mobile.js?v={{ asset_version }}"></script>
+{% if android %}<script src="/static/mobile.js?v={{ asset_version }}"></script>{% endif %}
 </body>
 </html>

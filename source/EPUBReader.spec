@@ -15,6 +15,7 @@ a = Analysis(
         ('../static/style.css', 'static'),
         ('../static/brand.png', 'static'),
         ('../icon.ico', '.'),
+        ('../config.example.ini', '.'),
     ],
     hiddenimports=[],
     hookspath=[],
@@ -50,6 +51,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['icon.ico'],
+    icon=['../icon.ico'],
     version='version_info.txt',
 )

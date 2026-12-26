@@ -56,6 +56,11 @@ def hash_text(text: str) -> str:
     return hashlib.sha1(text.strip().encode("utf-8")).hexdigest()
 
 
+def dictionary_key(word: str, engine: str = "") -> str:
+    prefix = f"dict|{engine}|" if engine else "dict|"
+    return hash_text(prefix + word.lower())
+
+
 def detect_language(texts: List[str]) -> str:
     """
     按抽样文本判断书的语种：中文字符占比 >= 30% 判为中文（zh），否则英文（en）。
@@ -80,7 +85,12 @@ class Store:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()
+        self._progress_cache = None
         self._init_schema()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
 
     # ==================================================================
     # 建表
@@ -113,6 +123,9 @@ class Store:
                     updated_at    TEXT,
                     PRIMARY KEY (book_hash, seg_index)
                 );
+
+                CREATE INDEX IF NOT EXISTS segments_status ON segments(book_hash, status);
+                CREATE INDEX IF NOT EXISTS segments_chapter ON segments(book_hash, chapter_index, seg_index);
 
                 -- ③ 按书维度的元数据（术语表 / 摘要）
                 CREATE TABLE IF NOT EXISTS meta (
@@ -305,6 +318,22 @@ class Store:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def translation_counts(self) -> dict:
+        """按状态汇总。别的窗口提交会改变 data_version，本连接写段落时主动失效。"""
+        with self._lock:
+            version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            if self._progress_cache is None or self._progress_cache[0] != version:
+                counts = {}
+                for key, status, count in self._conn.execute(
+                    "SELECT book_hash, status, COUNT(*) FROM segments GROUP BY book_hash, status"
+                ):
+                    row = counts.setdefault(key, {"total": 0, "done": 0, "failed": 0})
+                    row["total"] += count
+                    if status in (STATUS_DONE, STATUS_FAILED):
+                        row[status] = count
+                self._progress_cache = (version, counts)
+            return self._progress_cache[1]
+
     def get_book(self, book_hash: str) -> Optional[dict]:
         """按 hash 取一本书的信息。"""
         with self._lock:
@@ -401,21 +430,19 @@ class Store:
         """给一本书的阅读时长累加秒数（前端每 30 秒心跳上报一次）。"""
         if seconds <= 0:
             return
-        with self._lock:
+        with self._lock, self._conn:
             # 先记到本设备的账本上，再按"各设备之和"刷新总分
             me = self.device_id()
-            row = self._conn.execute(
-                "SELECT seconds FROM read_time_dev WHERE book_hash = ? AND device_id = ?",
+            # 先写再读，SQLite 将不同窗口的增量串行化，避免覆盖另一窗口的心跳。
+            self._conn.execute(
+                "INSERT OR IGNORE INTO read_time_dev (book_hash, device_id, seconds) VALUES (?, ?, 0)",
                 (book_hash, me),
-            ).fetchone()
-            mine = int(row["seconds"] or 0) if row else 0
-            self._upsert(
-                "read_time_dev",
-                {"book_hash": book_hash, "device_id": me},
-                {"seconds": mine + seconds},
+            )
+            self._conn.execute(
+                "UPDATE read_time_dev SET seconds=seconds+? WHERE book_hash=? AND device_id=?",
+                (seconds, book_hash, me),
             )
             self._recalc_total_read(book_hash)
-            self._conn.commit()
 
     def total_read_seconds(self) -> int:
         """全书库累计阅读秒数（书架统计条的总时长用）。"""
@@ -449,6 +476,7 @@ class Store:
     def delete_book(self, book_hash: str) -> None:
         """删除一本书及其全部关联数据。"""
         with self._lock:
+            self._progress_cache = None
             # 先记墓碑再删：删完就查不到 uid 了，云端那边会以为这些笔记还在
             self._add_tombstone("book", book_hash)
             for row in self._conn.execute(
@@ -456,33 +484,53 @@ class Store:
                 (book_hash,),
             ).fetchall():
                 self._add_tombstone("annotation", row["uid"])
-            for table in ("books", "segments", "meta", "annotations", "reading_progress"):
+            for table in ("books", "segments", "meta", "annotations", "read_time_dev", "reading_progress"):
                 self._conn.execute(f"DELETE FROM {table} WHERE book_hash = ?", (book_hash,))
             self._conn.commit()
 
     # ==================================================================
     # ② 段落（翻译缓存 / 断点续传）
     # ==================================================================
+    def register_import(self, book_hash, data, cover, language):
+        """一本书的书目和段落一次提交。补书时保留原进度、时长、封面和标注。"""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO books (book_hash, title, author, cover, chapter_count, "
+                "seg_count, language, added_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (book_hash, data["title"], data["author"], cover, len(data["chapters"]),
+                 len(data["segments"]), language, _now()),
+            )
+            self._conn.execute(
+                "UPDATE books SET chapter_count=?, seg_count=?, language=COALESCE(language, ?), "
+                "cover=COALESCE(NULLIF(cover, ''), ?) WHERE book_hash=?",
+                (len(data["chapters"]), len(data["segments"]), language, cover, book_hash),
+            )
+            self._insert_segments(book_hash, data["segments"])
+
     def init_segments(self, book_hash: str, segments: List[dict]) -> None:
         """
         登记全书段落清单。已存在的行不覆盖（从而保留上次翻译进度）。
 
         :param segments: [{"index": int, "chapter_index": int, "text": str}, ...]
         """
-        with self._lock:
-            self._conn.executemany(
-                """
-                INSERT OR IGNORE INTO segments
-                    (book_hash, seg_index, chapter_index, source, status, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    (book_hash, s["index"], s.get("chapter_index", 0), s["text"],
-                     STATUS_PENDING, _now())
-                    for s in segments
-                ],
-            )
-            self._conn.commit()
+        with self._lock, self._conn:
+            self._insert_segments(book_hash, segments)
+
+    def _insert_segments(self, book_hash, segments):
+        self._progress_cache = None
+        stamp = _now()
+        self._conn.executemany(
+            """
+            INSERT OR IGNORE INTO segments
+                (book_hash, seg_index, chapter_index, source, status, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                (book_hash, s["index"], s.get("chapter_index", 0), s["text"],
+                 STATUS_PENDING, stamp)
+                for s in segments
+            ),
+        )
 
     def get_segments(self, book_hash: str) -> List[dict]:
         """返回全书段落（按 seg_index 升序）。"""
@@ -493,15 +541,38 @@ class Store:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def get_done_map(self, book_hash: str) -> Dict[int, str]:
-        """返回已完成段落的 {seg_index: 译文}，用于断点续传与回填。"""
+    def chapter_sources(self, book_hash: str, chapter: int) -> List[dict]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT seg_index, translated FROM segments "
-                "WHERE book_hash = ? AND status = ?",
-                (book_hash, STATUS_DONE),
-            ).fetchall()
-        return {r["seg_index"]: (r["translated"] or "") for r in rows}
+            return [dict(r) for r in self._conn.execute(
+                "SELECT seg_index, source, status FROM segments "
+                "WHERE book_hash=? AND chapter_index=? ORDER BY seg_index",
+                (book_hash, chapter),
+            )]
+
+    def locate(self, book_hash: str, needle: str):
+        """导入时按文档顺序保存的原文，分批扫描，保留 Unicode 与空白匹配规则。"""
+        last = -1
+        while True:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT seg_index, chapter_index, source FROM segments "
+                    "WHERE book_hash=? AND seg_index>? ORDER BY seg_index LIMIT 256",
+                    (book_hash, last),
+                ).fetchall()
+            for last, chapter, source in rows:
+                text = " ".join((source or "").split())
+                if needle in text.lower():
+                    return {"chapter_index": chapter, "seg_index": last, "text": text[:300]}
+            if len(rows) < 256:
+                return None
+
+    def translation_sources(self, book_hash: str) -> List[dict]:
+        """全文任务仅需序号、原文和状态，不复制已有译文或时间戳。"""
+        with self._lock:
+            return [dict(row) for row in self._conn.execute(
+                "SELECT seg_index, source, status FROM segments WHERE book_hash=? ORDER BY seg_index",
+                (book_hash,),
+            )]
 
     def get_chapter_translations(self, book_hash: str, chapter_index: int) -> Dict[int, str]:
         """返回某一章节里已完成段落的 {seg_index: 译文}（供前端切换中文）。"""
@@ -521,20 +592,21 @@ class Store:
         """
         if not results:
             return
-        with self._lock:
+        with self._lock, self._conn:
+            self._progress_cache = None
+            stamp = _now()
             self._conn.executemany(
                 """
                 UPDATE segments
                    SET translated = ?, status = ?, updated_at = ?
                  WHERE book_hash = ? AND seg_index = ?
                 """,
-                [
-                    (r.get("translated", ""), r.get("status", STATUS_DONE), _now(),
+                (
+                    (r.get("translated", ""), r.get("status", STATUS_DONE), stamp,
                      book_hash, r["index"])
                     for r in results
-                ],
+                ),
             )
-            self._conn.commit()
 
     def stats(self, book_hash: str) -> dict:
         """统计翻译进度 {total, done, failed, pending}。"""
@@ -555,8 +627,9 @@ class Store:
     def set_meta(self, book_hash: str, key: str, value) -> None:
         with self._lock:
             self._conn.execute(
-                "INSERT OR REPLACE INTO meta (book_hash, key, value) VALUES (?, ?, ?)",
-                (book_hash, key, json.dumps(value, ensure_ascii=False)),
+                "INSERT OR REPLACE INTO meta (book_hash, key, value) "
+                "SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM books WHERE book_hash=?)",
+                (book_hash, key, json.dumps(value, ensure_ascii=False), book_hash),
             )
             self._conn.commit()
 
@@ -663,7 +736,7 @@ class Store:
             )
             self._conn.commit()
 
-    def list_dict_history(self, limit: int = 200) -> List[dict]:
+    def list_dict_history(self, limit: int = 200, engine: str = "") -> List[dict]:
         """
         返回查词记录，最近查的排前面。
 
@@ -690,7 +763,10 @@ class Store:
                 return []
 
             # 一次把用到的缓存都捞出来（marks 只是问号占位，不会有注入）
-            keys = [hash_text("dict|" + r["word"].lower()) for r in rows]
+            # 老库没有引擎标签。优先读取当前引擎，回退到原来的无标签缓存。
+            keys = [dictionary_key(r["word"]) for r in rows]
+            if engine:
+                keys.extend(dictionary_key(r["word"], engine) for r in rows)
             marks = ",".join("?" * len(keys))
             entries: Dict[str, dict] = {}
             for c in self._conn.execute(
@@ -706,7 +782,8 @@ class Store:
             {"word": r["word"], "looked_at": r["looked_at"],
              "book_hash": r["book_hash"], "book_title": r["book_title"],
              "chapter_index": r["chapter_index"], "seg_index": r["seg_index"],
-             "entry": entries.get(hash_text("dict|" + r["word"].lower()))}
+             "entry": (entries.get(dictionary_key(r["word"], engine))
+                       or entries.get(dictionary_key(r["word"])))}
             for r in rows
         ]
 
@@ -1132,7 +1209,8 @@ class Store:
         """云端已删除 → 本地也跟着删（不写墓碑，避免来回弹）。"""
         with self._lock:
             if kind == "book":
-                for table in ("books", "segments", "meta", "annotations",
+                self._progress_cache = None
+                for table in ("books", "segments", "meta", "annotations", "read_time_dev",
                               "reading_progress"):
                     self._conn.execute(
                         f"DELETE FROM {table} WHERE book_hash = ?", (key,)

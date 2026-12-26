@@ -1,49 +1,75 @@
-/* ==========================================================================
-   style.css —— 界面样式
-   --------------------------------------------------------------------------
-   设计目标：简洁、接近“微信读书”的阅读体验。
-   主题（浅色/深色）通过 <body data-theme="light|dark"> 切换，
-   字号通过 <body data-font-size="N"> 控制。
-   所有颜色都用 CSS 变量，改主题只需改变量。
-   ========================================================================== */
-
-/* ---------- 主题变量 ---------- */
+/* 译读 · 共用主题与排版 */
 :root {
-  --bg: #f7f7f5;              /* 页面背景 */
-  --surface: #ffffff;        /* 卡片/工具栏背景 */
-  --text: #1a1a1a;           /* 正文颜色 */
-  --text-soft: #8a8a8a;      /* 次要文字 */
-  --border: #e5e5e5;         /* 分割线 */
-  --accent: #07c160;         /* 主色（微信绿） */
-  --highlight: #d6e6f5;      /* 划线底色：淡蓝 */
-  --note: #3a7ab8;           /* 注释色（浅色背景上用偏深的蓝才看得清） */
-  --shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
-  /* 阅读区的「提示色」统一走低饱和中性色，不用系统默认的亮蓝 / 主色亮绿：
-     刺眼、和正文抢注意力。选区与朗读高亮直接写在各自规则里（高亮伪元素
-     对自定义变量的支持各家不一致），这里只放普通规则要用的两个变量。 */
-  --quote-line: #b0cbe4;                     /* 对照模式译文左侧竖线 */
-  /* 顶部栏 / 翻译进度条高度：正文区按这两个值预留顶部空间，
-     这样顶栏“滑出/收起”时正文不会跟着上下移动（见 .reader-content 的 padding-top） */
-  --reader-chrome-h: 53px;
+  --reader-chrome-h: 64px;
   --translate-bar-h: 30px;
+  --reading-font: "PingFang SC", "PingFang SC Medium", "Noto Sans CJK SC",
+                  "Source Han Sans SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  --gutter: max(5vw, (100vw - 1360px)/2);
 }
-
+body {
+  --highlight: #f3dfa7;
+  --note: #286894;
+  --shadow: 0 8px 28px #131b2c11, 0 2px 6px #131b2c0d;
+}
 body[data-theme="dark"] {
-  --bg: #16181c;
-  --surface: #212429;
-  --text: #d6d6d6;
-  --text-soft: #7d7d7d;
-  --border: #2f333a;
-  --accent: #07c160;
-  --highlight: #4a6fa5;         /* 深色下的划线：中饱和蓝实底，蓝味明确、夜间不刺眼 */
-  --note: #8ab4f8;              /* 注释色：照片里那种淡蓝 */
-  --shadow: 0 2px 10px rgba(0, 0, 0, 0.4);
-  --quote-line: #5d84b8;
+  --highlight: #6a5534;
+  --note: #9fc3eb;
+  --shadow: 0 6px 24px #0004;
+}
+body {
+  --bg: #f6f7fa; --surface: #ffffff; --text: #1d1d1f;
+  --text-soft: #606675; --border: #dfe2e9; --accent: #265fba;
+  --on-accent: #ffffff; --tint: #e6eefa; --quote-line: #b3c9e9;
+}
+body[data-theme="dark"] {
+  --bg: #17181b; --surface: #232429; --text: #f2f2f5;
+  --text-soft: #b4b8c3; --border: #383a42; --accent: #9cc4ff;
+  --on-accent: #10294b; --tint: #27364d; --quote-line: #516785;
+}
+body[data-palette="graphite"] {
+  --bg: #f6f6f6; --surface: #ffffff; --text: #1c1c1e;
+  --text-soft: #626266; --border: #dedee1; --accent: #48484d;
+  --on-accent: #ffffff; --tint: #e8e8ea; --quote-line: #c3c3c7;
+}
+body[data-theme="dark"][data-palette="graphite"] {
+  --bg: #171719; --surface: #242426; --text: #f3f3f5;
+  --text-soft: #bdbdc1; --border: #3b3b40; --accent: #e1e1e6;
+  --on-accent: #212125; --tint: #38383d; --quote-line: #66666d;
+}
+body[data-palette="sand"] {
+  --bg: #fbf7f1; --surface: #fffdf9; --text: #30271f;
+  --text-soft: #746257; --border: #e8ded1; --accent: #8b562c;
+  --on-accent: #ffffff; --tint: #f4e7d5; --quote-line: #d9bda1;
+}
+body[data-theme="dark"][data-palette="sand"] {
+  --bg: #1d1b19; --surface: #292622; --text: #f6eee5;
+  --text-soft: #c6b8ac; --border: #443c36; --accent: #e6bd91;
+  --on-accent: #372616; --tint: #443426; --quote-line: #836449;
+}
+body[data-palette="iris"] {
+  --bg: #f8f6fc; --surface: #ffffff; --text: #282530;
+  --text-soft: #6c637a; --border: #e4deef; --accent: #7051ad;
+  --on-accent: #ffffff; --tint: #efe8fa; --quote-line: #ccbce6;
+}
+body[data-theme="dark"][data-palette="iris"] {
+  --bg: #1b1920; --surface: #282530; --text: #f3eefb;
+  --text-soft: #c0b6d1; --border: #40394d; --accent: #c5adf8;
+  --on-accent: #2e1d4c; --tint: #3d3154; --quote-line: #756091;
+}
+body[data-palette="rose"] {
+  --bg: #fcf6f7; --surface: #fffdfd; --text: #302529;
+  --text-soft: #776169; --border: #ebdde1; --accent: #a14362;
+  --on-accent: #ffffff; --tint: #f9e5eb; --quote-line: #e7bbc7;
+}
+body[data-theme="dark"][data-palette="rose"] {
+  --bg: #20191c; --surface: #30262a; --text: #f9eef1;
+  --text-soft: #cdb6bf; --border: #49383f; --accent: #f5b0c4;
+  --on-accent: #45202c; --tint: #4a2a35; --quote-line: #88586a;
 }
 
 /* 让原生控件（输入框、下拉框、滚动条）跟随主题，不会在深色里冒白 */
 body[data-theme="light"] { color-scheme: light; }
-body[data-theme="dark"] { color-scheme: dark; }
+body[data-theme="dark"], html:has(body[data-theme="dark"]) { color-scheme: dark; }
 
 /* ---------- 基础 ---------- */
 * { box-sizing: border-box; }
@@ -78,8 +104,9 @@ button {
 /* ---------- 通用按钮 ---------- */
 .btn-primary {
   background: var(--accent);
-  color: #fff;
-  padding: 8px 18px;
+  color: var(--on-accent);
+  font-weight: 600;
+  padding: 10px 18px;
   border-radius: 20px;
   font-size: 14px;
 }
@@ -91,7 +118,7 @@ button {
   padding: 6px 8px;
   border-radius: 6px;
 }
-.btn-text:hover { color: var(--accent); background: rgba(7, 193, 96, 0.08); }
+.btn-text:hover { color: var(--accent); background: var(--tint); }
 
 .btn-icon {
   font-size: 14px;
@@ -102,168 +129,157 @@ button {
 /* ==========================================================================
    一、书架页
    ========================================================================== */
-.shelf-header {
+.glyph { width: 18px; height: 18px; flex-shrink: 0; }
+button { touch-action: manipulation; }
+button:active:not(:disabled) { opacity: .72; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.shelf-header, .shelf-summary, .shelf-tools, .shelf-heading, .shelf-filter,
+.shelf-stats, .shelf-search, .shelf-sort, .book-annos {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 22px 32px;
-  border-bottom: 1px solid var(--border);
-  /* 滚动书架时标题栏固定在顶部 */
+}
+.shelf-header {
   position: sticky;
-  top: 0;
   z-index: 10;
+  top: 0;
+  padding: 16px var(--gutter);
+  justify-content: space-between;
   background: var(--bg);
+  border-bottom: 1px solid var(--border);
 }
-.shelf-heading { display: flex; align-items: center; gap: 11px; min-width: 0; }
-.shelf-heading h1 { font-size: 20px; margin: 0; font-weight: 600; }
-.shelf-count { font-size: 13px; color: var(--text-soft); }
-
-/* 品牌图标：和桌面快捷方式 / 任务栏图标同一张图，建立统一识别 */
-.brand-logo {
-  width: 30px;
-  height: 30px;
-  flex: 0 0 auto;
+.shelf-heading { gap: 10px; font-size: 21px; letter-spacing: .06em; }
+.brand-logo { border-radius: 9px; width: 32px; height: 32px; box-shadow: var(--shadow); }
+.shelf-tools { gap: 12px; }
+.shelf-tools button, .reader-header button, .shelf-filter label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+.shelf-tools .btn-text, .reader-header > .btn-icon, .reader-actions > .btn-text {
+  color: var(--text);
+  min-height: 36px;
   border-radius: 9px;
-  box-shadow: 0 2px 8px rgba(8, 43, 37, 0.18);
-  user-select: none;
-  -webkit-user-select: none;
-  -webkit-user-drag: none;
 }
+.shelf-tools .btn-text:hover, .reader-header .btn-text:hover, #btn-back:hover { color: var(--accent); background: var(--tint); }
+#btn-import { margin-left: 8px; }
+#btn-import:disabled { opacity: .6; cursor: wait; }
+.shelf-summary { padding: 38px var(--gutter) 30px; justify-content: space-between; align-items: flex-end; }
+.shelf-summary h1 { margin: 0; font-size: 30px; line-height: 1.3; letter-spacing: -.025em; }
+/* 旧桌面模板将统计放在页头与书架之间，也要和封面共用边距。 */
+.shelf-heading h1 { font-size: 22px; margin: 0; letter-spacing: 0; }
+#shelf-view > .shelf-stats { margin: 0; padding: 22px var(--gutter); }
+.shelf-stats { margin-top: 10px; color: var(--text-soft); flex-wrap: wrap; }
+.stat-chip { font-size: 13px; padding: 0; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.stat-chip + .stat-chip::before { content: "·"; margin-inline: 9px; }
+.stat-chip .stat-num { margin-right: 4px; }
+.stat-chip.clickable:hover { color: var(--accent); text-decoration: underline; }
 
-/* 书架右上角工具区：词典 / 设置 / 导入 */
-.shelf-tools { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-
-/* 书库统计条 */
-.shelf-stats {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  padding: 18px 32px 0;
-}
-.stat-chip {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  padding: 8px 14px;
+.shelf-filter { gap: 10px; }
+.shelf-filter label {
+  min-height: 39px;
   border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--surface);
-  font-size: 12px;
   color: var(--text-soft);
+  border-radius: 11px;
+  padding-inline: 12px;
+  background: var(--surface);
 }
-.stat-chip .stat-num { font-size: 16px; font-weight: 600; color: var(--text); }
-/* 可点击的统计 chip（划线）：点了打开「笔记」总览 */
-.stat-chip.clickable { cursor: pointer; transition: border-color 0.15s, transform 0.15s; }
-.stat-chip.clickable:hover { border-color: var(--accent); transform: translateY(-1px); }
+.shelf-filter :focus-within { border-color: var(--accent); }
+.shelf-filter input, .shelf-filter select {
+  background: none; color: var(--text); border: 0; font: inherit;
+  font-size: 13px; outline: none; padding: 0; height: 36px;
+}
+.shelf-filter input { width: 172px; }
+.shelf-filter input::placeholder { color: var(--text-soft); }
+.shelf-filter select { cursor: pointer; appearance: none; }
+.shelf-filter option { background: var(--surface); }
+.shelf-sort { position: relative; }
+.shelf-sort .glyph { pointer-events: none; position: absolute; left: 12px; }
+.shelf-filter .shelf-sort { padding: 0; }
+.shelf-sort select { padding-inline: 37px 12px; }
+#shelf-no-match { padding-top: 14vh; text-align: center; color: var(--text-soft); }
+#shelf-reset { color: var(--accent); }
 
-#btn-import { display: inline-flex; align-items: center; gap: 6px; }
-#btn-import:disabled { opacity: 0.6; cursor: default; }
-.btn-import-plus { font-size: 16px; line-height: 1; }
-
-/* ---------- 书籍网格 ---------- */
+/* 每一格只显示书本和元数据，不遮挡封面。 */
 .book-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(152px, 1fr));
-  gap: 28px 22px;
-  padding: 26px 32px 64px;
+  grid-template-columns: repeat(auto-fill, minmax(154px, 1fr));
+  gap: 36px clamp(22px, 2.7vw, 42px);
+  padding: 0 var(--gutter) 64px;
 }
-
-.book-card { min-width: 0; }
-
-/* 封面外框：点击打开书；鼠标移上去轻微上浮 */
+.book-grid:empty { display: none; }
+.book-card { min-width: 0; position: relative; scroll-margin-top: 92px; }
 .cover-wrap {
+  width: 100%;
+  display: block;
+  padding: 0;
   position: relative;
   aspect-ratio: 2 / 3;
-  border-radius: 10px;
+  border-radius: 3px 7px 7px 3px;
   overflow: hidden;
   background: var(--surface);
-  box-shadow: var(--shadow);
-  cursor: pointer;
-  transition: transform 0.18s ease, box-shadow 0.18s ease;
+  box-shadow: 0 1px 3px #19221c22, 0 8px 14px -6px #19221c38;
+  transition: transform .16s ease, box-shadow .16s ease;
 }
-.book-card:hover .cover-wrap {
-  transform: translateY(-4px);
-  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.18);
+.cover-wrap::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(90deg, #0002, #fff2 2%, #0002 4%, transparent 6%);
+  border: 1px solid #0000000c;
+  border-radius: inherit;
+}
+@media (hover: hover) {
+  .book-card:hover .cover-wrap { transform: translateY(-2px); box-shadow: 0 12px 22px -8px #16261c52; }
 }
 .cover-wrap .cover { width: 100%; height: 100%; object-fit: cover; display: block; }
-
-/* 没有封面（或封面加载失败）时的首字色块，避免留白 */
 .cover-fallback {
-  width: 100%;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 38px;
-  font-weight: 600;
-  color: #fff;
-  background: linear-gradient(135deg, #07c160, #069a6e);
+  width: 100%; height: 100%; display: grid; place-items: center;
+  font: 500 46px var(--reading-font); color: #fffaf1; background: #62677b;
+  outline: 1px solid #ead5b588; outline-offset: -12px;
 }
-
-/* 左上角状态徽章：未翻译 / 翻译中 / 已译完 */
-.book-badge {
-  position: absolute;
-  left: 8px;
-  top: 8px;
-  font-size: 11px;
-  line-height: 1;
-  padding: 4px 8px;
-  border-radius: 999px;
-  color: #fff;
-  background: rgba(0, 0, 0, 0.55);
-}
-.book-badge.done { background: rgba(7, 193, 96, 0.95); }
-
-/* 右上角删除按钮：平时隐藏，鼠标移到卡片上才浮现；垃圾桶图标 */
+.book-card:nth-child(3n+2) .cover-fallback { background: #927260; }
+.book-card:nth-child(3n) .cover-fallback { background: #516785; }
 .book-del {
   position: absolute;
-  right: 8px;
-  top: 8px;
-  width: 30px;
-  height: 30px;
-  border-radius: 999px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #fff;
-  background: rgba(0, 0, 0, 0.55);
+  top: 8px; right: 8px;
+  width: 34px; height: 34px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: #111b;
+  color: white;
   opacity: 0;
-  transform: translateY(-4px);
-  transition: opacity 0.15s, transform 0.15s, background 0.15s;
+  pointer-events: none;
+  transition: opacity .14s;
 }
-.book-card:hover .book-del { opacity: 1; transform: none; }
-.book-del:hover { background: #e05252; }
-
+.book-card:hover .book-del, .book-del:focus-visible { opacity: 1; pointer-events: auto; }
+.book-del:hover { background: #b43530; }
 .book-title {
-  margin-top: 10px;
-  font-size: 13.5px;
-  font-weight: 500;
-  line-height: 1.45;
-  overflow: hidden;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  margin-top: 14px;
+  line-height: 1.35;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -.02em;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; overflow-wrap: anywhere;
+  cursor: pointer;
 }
-.book-sub { margin-top: 3px; font-size: 12px; color: var(--text-soft); }
+.book-sub { font-size: 13px; margin-top: 4px; color: var(--text-soft); white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.book-annos { font-size: 11.5px; color: var(--text-soft); margin-top: 7px; flex-wrap: wrap; line-height: 1.6; }
+.book-annos { gap: 2px 8px; font-variant-numeric: tabular-nums; }
+.book-annos > * { white-space: nowrap; }
+.book-badge.done { color: var(--accent); font-weight: 600; }
 
-/* 卡片上的划线统计（为 0 时 app.js 不渲染这一行） */
-.book-annos { margin-top: 7px; font-size: 12px; color: var(--text-soft); }
-
-/* ---------- 空书架 ---------- */
 .shelf-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 90px 20px;
-  text-align: center;
-  color: var(--text-soft);
+  display: flex; align-items: center; flex-direction: column;
+  padding: 16vh 20px 100px; text-align: center;
 }
-.shelf-empty svg { color: var(--border); margin-bottom: 8px; }
-.shelf-empty-title { margin: 0; font-size: 16px; color: var(--text); }
-.shelf-empty-tip { margin: 0; font-size: 13px; }
+.shelf-empty svg { color: var(--accent); }
+.shelf-empty-title { margin: 28px 0 8px; font-size: 24px; }
+.shelf-empty-tip { margin: 0 0 24px; font-size: 14px; color: var(--text-soft); }
 
 /* ---------- 拖拽导入提示层 ---------- */
 .drop-hint {
@@ -273,7 +289,7 @@ button {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(7, 193, 96, 0.10);
+  background: var(--tint);
 }
 .drop-hint-box {
   padding: 22px 34px;
@@ -307,7 +323,7 @@ button {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 16px;
+  padding: 10px clamp(12px, 2.6vw, 48px);
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   /* 沉浸式：鼠标移到窗口顶部才滑出（配合 .view.chrome-hidden 把 max-height 收到 0） */
@@ -315,10 +331,16 @@ button {
   overflow: hidden;
   transition: max-height 0.25s ease, padding 0.25s ease, opacity 0.2s ease;
 }
+#reader-book {
+  max-width: 30vw; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  margin-left: 6px; padding-left: 18px; border-left: 1px solid var(--border);
+  font-weight: 600; font-size: 15px;
+}
+#reader-book:not(:empty) + .reader-title::before { content: "/"; margin-right: 10px; opacity: .55; }
 .reader-title {
   flex: 1;
-  font-size: 15px;
-  font-weight: 600;
+  font-size: 14px;
+  color: var(--text-soft);
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -347,7 +369,7 @@ button {
   padding: 9px 12px;
   border-radius: 7px;
 }
-.more-dropdown button:hover { color: var(--accent); background: rgba(7, 193, 96, 0.08); }
+.more-dropdown button:hover { color: var(--accent); background: var(--tint); }
 
 /* 沉浸模式：顶部栏收起（鼠标移动时 app.js 会把它显示回来） */
 .view.chrome-hidden .reader-header {
@@ -375,7 +397,7 @@ button {
   position: absolute;
   left: 0; top: 0; bottom: 0;
   width: 0;
-  background: rgba(7, 193, 96, 0.18);
+  background: var(--tint);
   transition: width 0.3s;
 }
 .translate-bar-text {
@@ -406,17 +428,16 @@ button {
 .reader-content .inner {
   /* 舒适阅读宽度：约 60~70 个英文字符/行（印刷排版的经验值），
      太宽要扭头看太窄又频繁换行，720px + 居中是桌面端的甜点区 */
-  max-width: 720px;
+  max-width: 758px;
   margin: 0 auto;
   padding: 0 clamp(20px, 4vw, 48px);
   font-size: var(--reader-font-size, 19px);
-  line-height: 1.9;
+  line-height: 1.82;
   /* 字体顺序：苹果设备（Mac/iPad/iPhone）走「苹方」；Windows 没有苹方，
      退到微软雅黑；安卓没有苹方也没有雅黑，退到系统自带的思源黑体
      （Noto Sans CJK，和苹方同源于 Source Han Sans，字形基本一致）。
      苹方是苹果私有字体，不能打包进 APK 分发，所以安卓这一档只能是思源。 */
-  font-family: "PingFang SC", "PingFang SC Medium", "Noto Sans CJK SC",
-               "Source Han Sans SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  font-family: var(--reading-font);
   /* 两端对齐：不这么写，英文每行右边缘参差不齐（637/612/668…），
      看着像"没排好"。中文本来就该两端对齐。
      hyphens 只在浏览器认得 lang 时才断词，见 app.js 给 .inner 设的 lang。 */
@@ -425,6 +446,7 @@ button {
   hyphens: auto;
   -webkit-hyphens: auto;
 }
+.reader-content .inner[lang="en"] { overflow-wrap: anywhere; }
 .reader-content p { margin: 0 0 1.1em; }
 .reader-content img { max-width: 100%; height: auto; display: block; margin: 1em auto; }
 .reader-content h1, .reader-content h2, .reader-content h3 { line-height: 1.5; }
@@ -498,7 +520,7 @@ body[data-theme="dark"] ::selection {
   border-radius: 16px;
   white-space: nowrap;
 }
-.tts-bar button:hover { color: var(--accent); background: rgba(7, 193, 96, 0.08); }
+.tts-bar button:hover { color: var(--accent); background: var(--tint); }
 
 /* 从词典 / 划线跳回原文后的「返回词典 / 返回划线」按钮（左下角） */
 .back-panel {
@@ -521,10 +543,10 @@ body[data-theme="dark"] ::selection {
    左侧一条细的中性灰线（不用亮绿主色，深色底上会太跳）+ 略小字号，
    和英文原文形成清晰层级、避免与下一段粘连 */
 .reader-content .seg-zh {
-  margin: -0.5em 0 1.2em;
+  margin: -.55em 0 1.65em;
   padding: 2px 0 2px 12px;
   border-left: 2px solid var(--quote-line);
-  font-size: 0.92em;
+  font-size: .89em;
   line-height: 1.8;
   color: var(--text-soft);
   font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC",
@@ -613,7 +635,7 @@ body[data-theme="dark"] ::selection {
 .chapter-nav button:hover:not(:disabled) {
   color: var(--accent);
   border-color: var(--accent);
-  background: rgba(7, 193, 96, 0.06);
+  background: var(--tint);
 }
 .chapter-nav button:disabled { opacity: 0.35; cursor: default; }
 .chapter-nav-info { font-size: 12px; color: var(--text-soft); }
@@ -652,22 +674,24 @@ body[data-theme="dark"] ::selection {
   align-items: center;
   gap: 2px;
   padding: 2px;
-  background: var(--border);
-  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  margin-right: 14px;
 }
 .lang-switch button {
   font-size: 13px;
   line-height: 1.2;
   white-space: nowrap;
   color: var(--text-soft);
-  padding: 5px 12px;
-  border-radius: 999px;
+  padding: 7px 14px;
+  border-radius: 9px;
   transition: background 0.18s, color 0.18s;
 }
 .lang-switch button:hover { color: var(--text); }
 .lang-switch button.active {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 /* 翻译气泡（可拖动、限高，见 app.js 的 placeBubble） */
@@ -714,7 +738,7 @@ body[data-theme="dark"] ::selection {
   padding: 6px 0;
   border-radius: 6px;
 }
-.bubble-actions button:hover { color: var(--accent); background: rgba(7, 193, 96, 0.08); }
+.bubble-actions button:hover { color: var(--accent); background: var(--tint); }
 
 /* ==========================================================================
    四、弹窗
@@ -722,7 +746,7 @@ body[data-theme="dark"] ::selection {
 .modal {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.4);
+  background: rgba(16, 24, 22, .38);
   z-index: 80;
   display: flex;
   align-items: center;
@@ -785,7 +809,7 @@ body[data-theme="dark"] ::selection {
   cursor: pointer;
   border-bottom: 1px solid var(--border);
 }
-.toc-list li:hover { background: rgba(7, 193, 96, 0.06); }
+.toc-list li:hover { background: var(--tint); }
 .toc-list li.current { color: var(--accent); font-weight: 600; }
 
 /* ---------- 笔记 / 划线（两级页面，仿微信读书：总览 → 某本书的明细） ---------- */
@@ -901,9 +925,9 @@ body[data-theme="dark"] ::selection {
   padding: 7px 14px;
   border-radius: 10px;
 }
-.nd-actions button:hover { color: var(--accent); background: rgba(7, 193, 96, 0.08); }
+.nd-actions button:hover { color: var(--accent); background: var(--tint); }
 /* 「释义」开关：开着时按钮保持高亮，一眼看出当前状态 */
-.nd-actions button.active { color: var(--accent); background: rgba(7, 193, 96, 0.13); }
+.nd-actions button.active { color: var(--accent); background: var(--tint); }
 
 .nd-searchbar { padding: 4px 16px 10px; }
 .nd-searchbar .setting-input { margin-left: 0; width: 100%; }
@@ -967,7 +991,7 @@ body[data-theme="dark"] ::selection {
   flex-shrink: 0;
   margin-top: 1px;
 }
-.nd-badge.hl { background: rgba(7, 193, 96, 0.13); color: var(--accent); }
+.nd-badge.hl { background: var(--tint); color: var(--accent); }
 .nd-item-main { flex: 1; min-width: 0; padding-right: 56px; }
 .nd-item-text { font-size: 14px; line-height: 1.6; word-break: break-word; }
 /* 点“划线的文字”可以跳回原文里的这句话（见 app.js 第 10 节） */
@@ -1015,7 +1039,7 @@ body[data-theme="dark"] ::selection {
 
 /* 词典词条卡片：复用笔记条目的骨架，正文换成单词 + 音标 + 释义 + 例句 */
 .dict-badge {
-  background: rgba(7, 193, 96, 0.13);
+  background: var(--tint);
   color: var(--accent);
   font-size: 11.5px;
   letter-spacing: 0.2px;
@@ -1126,7 +1150,7 @@ body[data-theme="dark"] ::selection {
 }
 .setting-controls { display: flex; align-items: center; gap: 10px; }
 
-/* 主题选择：当前生效的一项有明确的绿色描边 + 浅色底，避免“点了不知道选没选中” */
+/* 主题选择：当前生效的一项有明确的选中描边 + 浅色底，避免“点了不知道选没选中” */
 .theme-choice {
   display: inline-flex;
   align-items: center;
@@ -1146,19 +1170,51 @@ body[data-theme="light"] #theme-light,
 body[data-theme="dark"] #theme-dark {
   color: var(--accent);
   border-color: var(--accent);
-  background: rgba(7, 193, 96, 0.10);
+  background: var(--tint);
   font-weight: 500;
 }
 
 /* ---------- 设置面板里的“翻译模型”表单 ---------- */
-.setting-section {
-  margin-top: 4px;
-  padding: 14px 20px 6px;
-  border-top: 1px solid var(--border);
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-soft);
+.setting-nav {
+  display: flex; margin: 16px 20px; padding: 4px;
+  background: var(--bg); border-radius: 12px;
 }
+.setting-nav button { flex: 1; font-size: 14px; min-height: 34px; color: var(--text-soft); border-radius: 9px; }
+.setting-nav [aria-pressed="true"] { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: 0 1px 4px #0002; }
+.type-sample {
+  margin: 22px 20px 10px; padding: 28px 16px; font-size: var(--reader-font-size);
+  background: var(--bg); border-radius: 14px; text-align: center; line-height: 1.75;
+}
+.type-sample { font-family: var(--reading-font); border: 1px solid var(--border); }
+.type-sample small { color: var(--text-soft); font-size: .89em; }
+.palette-set { margin: 16px 20px 22px; padding: 0; border: 0; min-width: 0; }
+.palette-set legend { font-size: 14px; padding: 0; margin-bottom: 12px; }
+.palette-list { display: grid; grid-template-columns: repeat(5, minmax(0,1fr)); gap: 6px; }
+.palette-list label { position: relative; cursor: pointer; min-width: 0; }
+.palette-list input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.palette-list span { pointer-events: none; display: grid; justify-items: center; gap: 7px; color: var(--text-soft); font-size: 13px; }
+.palette-list span::before {
+  content: ""; width: 32px; height: 32px; border-radius: 50%;
+  background: var(--swatch); box-shadow: inset 0 0 0 1px #0001;
+  border: 3px solid var(--surface); outline: 2px solid transparent; transition: outline-color .14s;
+}
+.palette-list input:checked + span { color: var(--accent); font-weight: 600; }
+.palette-list input:checked + span::before { outline-color: var(--accent); }
+.palette-list input:checked + span::after {
+  content: ""; position: absolute; top: 11px; width: 6px; height: 11px;
+  border: solid #22232b; border-width: 0 2px 2px 0; transform: rotate(45deg);
+}
+.palette-list input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 9px; }
+.palette-list label:active span { opacity: .7; }
+.palette-list label:hover span { color: var(--text); }
+#settings-modal .modal-box { max-width: 510px; max-height: 86dvh; box-shadow: 0 20px 70px #1113; border-radius: 20px; }
+#settings-modal .modal-head { border: 0; padding: 18px 22px 0; font-size: 19px; position: static; }
+#settings-modal .modal-close { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--bg); }
+#settings-modal .setting-row { padding-block: 12px; }
+#settings-modal .setting-row:last-child { border: 0; }
+#settings-modal .setting-controls button { min-width: 38px; min-height: 36px; }
+#settings-modal #font-value { min-width: 32px; text-align: center; font-weight: 600; }
+#font-minus, #font-plus { background: var(--bg); color: var(--text); }
 .setting-input {
   flex: 1;
   min-width: 0;
@@ -1173,6 +1229,7 @@ body[data-theme="dark"] #theme-dark {
 }
 .setting-input:focus { outline: none; border-color: var(--accent); }
 .setting-input-sm { flex: 0 0 auto; width: 188px; }
+#llm-local .setting-input-sm { width: min(260px, 68%); min-width: 0; }
 .setting-hint {
   margin: 0;
   padding: 10px 20px 0;
@@ -1222,7 +1279,7 @@ body[data-theme="dark"] #theme-dark {
   background: var(--text-soft);
   flex: 0 0 auto;
 }
-.llm-status.is-on .dot { background: var(--accent); box-shadow: 0 0 0 3px rgba(7,193,96,.16); }
+.llm-status.is-on .dot { background: var(--accent); box-shadow: 0 0 0 3px var(--tint); }
 .llm-status.is-on b { color: var(--text); font-weight: 500; }
 .llm-status.is-off .dot { background: #d9534f; }
 .setting-value {
@@ -1572,4 +1629,30 @@ body[data-theme="dark"] #theme-dark {
   white-space: nowrap;
   word-break: keep-all;
   border-radius: 1px;
+}
+
+@media (max-width: 760px) {
+  .shelf-summary { flex-wrap: wrap; gap: 20px; padding: 26px var(--gutter) 22px; }
+  .shelf-filter { width: 100%; }
+  .shelf-search { flex: 1; min-width: 0; }
+  .shelf-filter input { flex: 1; min-width: 0; }
+  .shelf-summary h1 { font-size: 25px; }
+  .shelf-tools { gap: 2px; }
+  html:not(.is-android) .shelf-tools button:not(#btn-import) .glyph, #reader-book, .reader-header .glyph { display: none; }
+  .reader-header .lang-switch { margin-right: 0; }
+  .reader-header { gap: 1px; padding-inline: 6px; }
+  .reader-header .lang-switch button { padding-inline: 7px; }
+  .book-title { font-size: 14px; }
+}
+@media (max-width: 520px) {
+  .shelf-heading strong, .reader-title { display: none; }
+  .shelf-header { padding: 12px 10px; }
+  .shelf-tools #btn-import { padding-inline: 9px; margin: 0; }
+  .shelf-tools #btn-import .glyph { display: none; }
+  .reader-actions { flex: 1; justify-content: space-evenly; }
+  .reader-header button { white-space: nowrap; }
+  .book-grid { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 25px 20px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }

@@ -5,7 +5,7 @@ import os
 import sys
 import tempfile
 import threading
-import time
+import unittest
 import urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -85,17 +85,23 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, rows)
 
 
-def main():
-    srv = HTTPServer(("127.0.0.1", 0), Handler)
-    port = srv.server_address[1]
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{port}"
+class SyncTests(unittest.TestCase):
+    def test_two_devices(self):
+        DB.clear()
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        _exercise(self, tmp.name, f"http://127.0.0.1:{srv.server_port}")
 
-    tmp = tempfile.mkdtemp()
 
+def _exercise(test, tmp, url):
     # ---------------- 设备 A ----------------
     dbA = os.path.join(tmp, "A.db")
     storeA = Store(dbA)
+    test.addCleanup(storeA.close)
     storeA.add_book("hashA", "The Old Man and the Sea", "Hemingway", None, 12, 340, "en")
     storeA.add_annotation("hashA", 3, 77, "note", "he was an old man", "海明威的写法真干净", 0, 18)
     storeA.set_progress("hashA", 3, 77, 0.42)
@@ -110,6 +116,7 @@ def main():
 
     # ---------------- 设备 B（全新空库） ----------------
     storeB = Store(os.path.join(tmp, "B.db"))
+    test.addCleanup(storeB.close)
     engB = SyncEngine(storeB, os.path.join(tmp, "B.json"), url, "anonkey")
     engB.login("me@example.com", "secret123")
     print("B 同步:", engB.sync()["message"])
@@ -119,6 +126,12 @@ def main():
     print("B 偏好:", storeB.list_app_kv())
     print("B 查词:", [(r["word"], r["chapter_index"]) for r in storeB.list_dict_history()])
 
+    test.assertEqual(storeB.get_book("hashA")["chapter_count"], 12)
+    test.assertEqual(storeB.get_progress("hashA")["seg_index"], 77)
+    test.assertEqual(storeB.list_annotations("hashA")[0]["char_start"], 0)
+    test.assertEqual(storeB.list_dict_history()[0]["chapter_index"], 3)
+    test.assertEqual(storeB.get_app_kv("fontSize"), 21)
+
     # ---------------- B 改，A 拉 ----------------
     storeB.set_progress("hashA", 7, 200, 0.9)
     storeB.set_app_kv("theme", "light")
@@ -126,6 +139,9 @@ def main():
     print("A 拉取:", engA.sync()["message"])
     print("A 看到的新进度:", storeA.get_progress("hashA"))
     print("A 看到的新主题:", storeA.get_app_kv("theme"))
+
+    test.assertEqual(storeA.get_progress("hashA")["seg_index"], 200)
+    test.assertEqual(storeA.get_app_kv("theme"), "light")
 
     # ---------------- B 删除一条笔记，A 应跟着删 ----------------
     anno = storeB.list_annotations("hashA")[0]
@@ -138,9 +154,8 @@ def main():
     with LOCK:
         print("云端记录:", sorted((r["kind"], r["key"][:10], r["deleted"]) for r in DB.values()))
 
-    srv.shutdown()
-    print("\n全部通过")
+    test.assertEqual(storeA.list_annotations("hashA"), [])
 
 
 if __name__ == "__main__":
-    main()
+    unittest.main()
