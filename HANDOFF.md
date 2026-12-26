@@ -11,7 +11,7 @@
 
 ## 本次更新
 
-- Windows 1.3.1 和 Android 共用 Yidu 显示名与米白色日出书页图标。保留 EPUBReader.exe、Android 包名 com.zihang.yidu、原签名及原有数据目录。下载记录识别兼容旧中文名称。
+- Windows 1.3.1 和 Android 1.0.45 共用 Yidu 显示名与米白色日出书页图标。保留 EPUBReader.exe、Android 包名 com.zihang.yidu、原签名及原有数据目录。下载记录识别兼容旧中文名称。
 - Android 书架由页面根元素滚动。旧样式在 body 同时设置横向裁切和禁止滚动传递，导致这个等高容器吞掉上下滑动。保持 body 默认溢出行为，仅在 html 设置横向裁切和边界策略。正文和目录保留独立滚动。
 - 复现时 390 × 844 的书架有 2,375 px 高，旧版滑动后 scrollY 仍为 0。相同手势修复后移动 339 px，反向滑动回到 0。另测 360 × 640 和 812 × 375。长按封面时仅在触发确认框后取消本次松手的合成点击。已测长按取消、末行可见、打开最后一本书和返回后继续滑动。自动化没有覆盖真实设备厂商的所有 WebView。
 - 在安装了 Chrome、Playwright 和项目 Python 依赖的环境执行 `python tests/scroll_android.py`。也可以追加 APK 路径直接测试包内模板、脚本与样式。发布工作流会在上传前运行这项检查。
@@ -23,6 +23,18 @@ npm install --prefix $renderer --no-save @resvg/resvg-js@2.6.2
 $env:NODE_PATH = Join-Path $renderer 'node_modules'
 node tools/make_icon.cjs
 ```
+
+## 当前发布与核验
+
+[Windows 1.3.1](https://github.com/zihangchu301-source/Yidu/releases/tag/windows-v1.3.1) 和 [Android 1.0.45](https://github.com/zihangchu301-source/Yidu/releases/download/android-latest/yidu-1.0.45.apk) 均已回下载。见 [构建记录](https://github.com/zihangchu301-source/Yidu/actions/runs/51978587087)。1.0.44 修复了书架上下滑动，1.0.45 另修复长按松手误触。
+
+已验证 Windows 首次启动及十档图标，安卓 v1/v2 签名、前版证书、版本、页面和 Python 资源。安装包内的书架在三个触屏视口各完成两组双向滑动，长按取消通过。仍需真机检查更新和厂商 WebView。
+
+| 文件 | SHA-256 |
+|---|---|
+| Yidu-Windows.zip | b2bc29d9e45925ddd53f07f3fcce21ab00425765361afb7dd0e97c1aa64d7b81 |
+| EPUBReader.exe | 377beb18ef9d43959593ec7ebc51e668c839ab054e01064c4d96fa85c242f1a6 |
+| yidu-1.0.45.apk | bd484dd519e0e184552b5d8163bfb3e3a64c32d4ae6fe7d4eacc4b469b18048d |
 
 ## 上一版发布与核验
 
