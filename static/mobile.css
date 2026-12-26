@@ -7,11 +7,15 @@
    ========================================================================== */
 
 /* ---------- 基础：禁止横向溢出 / 下拉刷新，去掉点击高亮方块 ---------- */
+html.is-android {
+  /* 书架由根页面滚动。body 上同时设置横向裁切和禁止滚动传递，会截断书架的上下滑动。 */
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: none;
+}
 html.is-android,
 html.is-android body {
   max-width: 100vw;
-  overflow-x: hidden;
-  overscroll-behavior: none;
   -webkit-tap-highlight-color: transparent;
   /* 根元素也铺底色：页面画到状态栏区域时，不会出现黑边 */
   background: var(--bg);

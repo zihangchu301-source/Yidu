@@ -25,7 +25,7 @@ def syncTemplates = tasks.register("syncWebTemplates", Sync) {
 def syncPython = tasks.register("syncPythonSources", Sync) {
     from("${rootProject.projectDir}/../source") {
         include "*.py"
-        exclude "make_icon.py", "main.py"
+        exclude "main.py"
     }
     from("${rootProject.projectDir}/../python_shims") {
         include "*.py", "openai/*.py"
@@ -59,7 +59,7 @@ def versionNameStr = "1.0." + runNo
 // 应用内更新改用 yidu-<版本>.apk，URL 每次都不一样，绝不会下到旧版本。
 versionAsset.setText(groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson([
         built_at    : builtAt,
-        app         : "译读",
+        app         : "Yidu",
         version_name: versionNameStr,
         version_code: runNo.toInteger(),
         apk         : "https://github.com/zihangchu301-source/Yidu/releases/download/android-latest/yidu-${versionNameStr}.apk",

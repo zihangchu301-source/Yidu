@@ -1,4 +1,4 @@
-/* 译读 · 共用主题与排版 */
+/* Yidu · 共用主题与排版 */
 :root {
   --reader-chrome-h: 64px;
   --translate-bar-h: 30px;
@@ -148,7 +148,7 @@ button:active:not(:disabled) { opacity: .72; }
   border-bottom: 1px solid var(--border);
 }
 .shelf-heading { gap: 10px; font-size: 21px; letter-spacing: .06em; }
-.brand-logo { border-radius: 9px; width: 32px; height: 32px; box-shadow: var(--shadow); }
+.brand-logo { width: 32px; height: 32px; filter: drop-shadow(0 1px 2px rgb(68 47 34 / 12%)); }
 .shelf-tools { gap: 12px; }
 .shelf-tools button, .reader-header button, .shelf-filter label {
   display: inline-flex;

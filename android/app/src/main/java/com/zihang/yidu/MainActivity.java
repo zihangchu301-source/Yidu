@@ -477,7 +477,7 @@ public class MainActivity extends Activity {
 
             downloadManager = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
             DownloadManager.Request req = new DownloadManager.Request(Uri.parse(dlUrl));
-            req.setTitle("译读 " + ver + " 更新");
+            req.setTitle("Yidu " + ver + " 更新");
             req.setDescription("正在下载新版本…");
             req.setMimeType("application/vnd.android.package-archive");
             req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
@@ -643,7 +643,7 @@ public class MainActivity extends Activity {
         }, 60_000L);
     }
 
-    /** 清掉以前所有已下载完成的「译读」更新包（只动本 App 自己创建的下载记录）。 */
+    /** 清掉以前所有已下载完成的 Yidu 更新包（只动本 App 自己创建的下载记录）。 */
     private void purgeOldUpdateApks() {
         try {
             DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
@@ -665,7 +665,7 @@ public class MainActivity extends Activity {
                     String title = titleCol >= 0 ? c.getString(titleCol) : null;
                     String localUri = uriCol >= 0 ? c.getString(uriCol) : null;
                     int status = statusCol >= 0 ? c.getInt(statusCol) : 0;
-                    boolean mine = (title != null && title.startsWith("译读"))
+                    boolean mine = (title != null && (title.startsWith("Yidu ") || title.startsWith("译读")))
                             || (localUri != null && localUri.contains("yidu-update-"));
                     // 只清已完成 / 失败的历史包，正在下载的不动
                     boolean settled = status == DownloadManager.STATUS_SUCCESSFUL

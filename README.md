@@ -1,10 +1,12 @@
-# 译读 Yidu
+# <img src="static/brand.png" width="42" alt=""> Yidu
 
 在 Windows 和 Android 上读英文 EPUB。遇到生词可以点选查词，读长句可以切到逐段对照，读完全章再回到原文。书籍、译文、笔记和进度保存在设备上。
 
-[下载 Windows 版](https://github.com/zihangchu301-source/Yidu/releases/download/windows-v1.3.0/Yidu-Windows.zip) · [下载 Android 版](https://github.com/zihangchu301-source/Yidu/releases/tag/android-latest) · [维护与交接](HANDOFF.md)
+[下载 Windows 版](https://github.com/zihangchu301-source/Yidu/releases/download/windows-v1.3.1/Yidu-Windows.zip) · [下载 Android 版](https://github.com/zihangchu301-source/Yidu/releases/tag/android-latest) · [维护与交接](HANDOFF.md)
 
-![译读书架，支持搜索、排序和查看阅读进度](docs/screenshots/shelf.png)
+![Yidu 书架，支持搜索、排序和查看阅读进度](docs/screenshots/shelf.png)
+
+本次更新统一了 Yidu 名称和图标，修复 Android 书架无法上下滑动的问题。升级时沿用原有书库。
 
 ## 开始阅读
 

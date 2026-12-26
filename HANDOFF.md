@@ -1,8 +1,23 @@
-# 译读维护交接
+# Yidu 维护交接
 
-适用于 Windows 1.3.0 和 Android 1.0.43。本文是唯一的项目交接入口。安装与截图见 [README](README.md)，同步协议和建表文件见 [同步说明](docs/cloud-sync.md)、[SQL](docs/supabase_schema.sql)。
+本文是唯一的项目交接入口。安装与截图见 [README](README.md)，同步协议和建表文件见 [同步说明](docs/cloud-sync.md)、[SQL](docs/supabase_schema.sql)。
 
-## 当前发布与核验
+## 本次更新
+
+- Windows 1.3.1 和 Android 共用 Yidu 显示名与米白色日出书页图标。保留 EPUBReader.exe、Android 包名 com.zihang.yidu、原签名及原有数据目录。下载记录识别兼容旧中文名称。
+- Android 书架由页面根元素滚动。旧样式在 body 同时设置横向裁切和禁止滚动传递，导致这个等高容器吞掉上下滑动。保持 body 默认溢出行为，仅在 html 设置横向裁切和边界策略。正文和目录保留独立滚动。
+- 复现时 390 × 844 的书架有 2,375 px 高，旧版滑动后 scrollY 仍为 0。相同手势修复后移动 339 px，反向滑动回到 0。另测 360 × 640 和 812 × 375。合并前检查长按、打开图书、目录与底栏。自动化没有覆盖真实设备厂商的所有 WebView。
+- 在安装了 Chrome、Playwright 和项目 Python 依赖的环境执行 `python tests/scroll_android.py`。也可以追加 APK 路径直接测试包内模板、脚本与样式。发布工作流会在上传前运行这项检查。
+- 维护图标时编辑 `tools/yidu.svg`，保留背景与前景分组。生成器只在开发时需要 Node.js 和 resvg。安卓 7 使用五档位图，8 以上使用自适应图层，13 以上增加主题单色层。改图标后一起更新 EXE、根目录图标、网页资源和 APK。
+
+```powershell
+$renderer = Join-Path $env:TEMP 'yidu-icon-renderer'
+npm install --prefix $renderer --no-save @resvg/resvg-js@2.6.2
+$env:NODE_PATH = Join-Path $renderer 'node_modules'
+node tools/make_icon.cjs
+```
+
+## 上一版发布与核验
 
 - [桌面包](https://github.com/zihangchu301-source/Yidu/releases/tag/windows-v1.3.0) 来自 `39ae2b3`。[Android 1.0.43](https://github.com/zihangchu301-source/Yidu/releases/download/android-latest/yidu-1.0.43.apk) 来自 `d4cf2ba`，后者只更新校验与发布流程。[构建记录](https://github.com/zihangchu301-source/Yidu/actions/runs/51975471684)。
 - 已回下载验证 Windows 首次运行和静态资源。安卓包通过 v1、v2 签名及前版证书比对，已核对版本元数据、两种 ARM 架构、Python 模块和页面资源。没有安卓真机安装结果。

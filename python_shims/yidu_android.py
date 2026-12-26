@@ -40,7 +40,7 @@ DEFAULT_PORT = 8720
 _CLOUD_URL = "https://spb-c8q8ryx5q2hgmctu.supabase.opentrust.net"
 _CLOUD_ANON_KEY = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiIsInJlZiI6InNwYi1jOHE4cnl4NXEyaGdtY3R1IiwiaXNzIjoic3VwYWJhc2UiLCJpYXQiOjE3OTM5NDQ5MDQsImV4cCI6MjEwOTUyMDkwNH0.SEAAMDU3wz_8Vnmn90PbiaFCvB38x9MWTFzCfdDW8xQ"
 
-_DEFAULT_CONFIG = """; 译读 · 英文阅读器（安卓版）配置文件
+_DEFAULT_CONFIG = """; Yidu（安卓版）配置文件
 ; API Key 可以稍后在 App 里的「设置」面板填写，也可以直接编辑本文件
 
 [api]

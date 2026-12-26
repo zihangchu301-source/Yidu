@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="ivory" x1="0" y1="0" x2=".3" y2="1">
+      <stop stop-color="#fffdf9"/><stop offset="1" stop-color="#f8eee4"/>
+    </linearGradient>
+    <linearGradient id="peach" x1="0" y1="0" x2=".5" y2="1">
+      <stop stop-color="#ffdab2"/><stop offset="1" stop-color="#ffa380"/>
+    </linearGradient>
+    <path id="tile" d="M512 0C739 0 853 0 938 86S1024 285 1024 512 1024 853 938 938 739 1024 512 1024 171 1024 86 938 0 739 0 512 0 171 86 86 285 0 512 0Z"/>
+    <path id="sun" d="M328 374a184 184 0 0 1 368 0v8Q587 408 512 470Q437 408 328 382Z"/>
+    <path id="book" d="M512 794C441 731 338 695 211 688Q189 686 189 662V450Q189 428 213 430C335 439 436 477 512 551C588 477 689 439 811 430Q835 428 835 450V662Q835 686 813 688C686 695 583 731 512 794ZM512 551V793"/>
+  </defs>
+  <g id="background">
+    <use href="#tile" fill="url(#ivory)"/>
+    <use href="#tile" transform="translate(3 3) scale(.99414)" fill="none" stroke="#735646" stroke-opacity=".11" stroke-width="6"/>
+  </g>
+  <g id="mark">
+    <use href="#sun" fill="url(#peach)"/>
+    <use href="#book" fill="none" stroke="#655751" stroke-linecap="round" stroke-linejoin="round" stroke-width="46"/>
+  </g>
+</svg>

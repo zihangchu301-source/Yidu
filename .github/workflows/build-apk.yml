@@ -57,7 +57,7 @@ jobs:
             exit 0
           }
           if ($LASTEXITCODE) {
-            gh release create $tag --target $env:GITHUB_SHA --title "译读 Windows $version" --notes "解压 ZIP 后打开 EPUBReader.exe。升级请同时替换 EXE 和随包的三个静态文件，保留书库与配置。模型和推理引擎需另行安装。"
+            gh release create $tag --target $env:GITHUB_SHA --title "Yidu Windows $version" --notes "更新 Yidu 图标与名称。解压 ZIP 后打开 EPUBReader.exe。升级请同时替换 EXE 和随包的三个静态文件，保留书库与配置。模型和推理引擎需另行安装。"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
           gh release upload $tag Yidu-Windows.zip $exe.FullName --clobber
@@ -82,7 +82,7 @@ jobs:
         run: |
           node --check static/app.js
           node --check static/mobile.js
-          python3 -m pip install flask ebooklib beautifulsoup4 tenacity
+          python3 -m pip install flask ebooklib beautifulsoup4 tenacity 'playwright>=1.45,<2'
           python3 -m unittest discover -s tests -p test_android.py -v
       - name: Build signed release
         env:
@@ -116,6 +116,8 @@ jobs:
           grep -q '^Verified using v1 .*: true' /tmp/sig
           grep -q '^Verified using v2 .*: true' /tmp/sig
           sha256sum yidu-1.0-debug.apk
+      - name: Check touch scrolling with the packaged Android UI
+        run: python3 tests/scroll_android.py yidu-1.0-debug.apk
       - uses: actions/upload-artifact@v4
         with:
           name: yidu-apk
@@ -138,7 +140,7 @@ jobs:
             "$SIGNER" verify --print-certs /tmp/yidu-1.0-debug.apk > /tmp/previous
             diff <(grep 'certificate SHA-256 digest:' /tmp/previous) <(grep 'certificate SHA-256 digest:' /tmp/sig)
           else
-            gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --title "译读 Android" --notes "安卓版"
+            gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --title "Yidu Android" --notes "安卓版"
           fi
           cp yidu-1.0-debug.apk "yidu-$VER.apk"
           gh release upload "$TAG" "yidu-$VER.apk" yidu-1.0-debug.apk --clobber
@@ -147,4 +149,4 @@ jobs:
           for need in "yidu-$VER.apk" yidu-1.0-debug.apk version.json; do
             grep -Fx "$need" /tmp/assets.txt
           done
-          gh release edit "$TAG" --title "译读 Android $VER" --notes "推荐下载 [yidu-$VER.apk](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/yidu-$VER.apk)。签名 Release 包，旧版检查更新链接继续有效。支持后台初始化、五套配色与双语阅读。对应源码 $GITHUB_SHA。"
+          gh release edit "$TAG" --title "Yidu Android $VER" --notes "推荐下载 [yidu-$VER.apk](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/yidu-$VER.apk)。签名 Release 包，旧版检查更新链接继续有效。修复书架无法上下滑动，统一 Yidu 名称与图标。对应源码 $GITHUB_SHA。"

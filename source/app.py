@@ -3,7 +3,7 @@
 app.py —— 桌面 App 入口（PyInstaller 打包用）
 ==============================================
 名称 / 图标：
-    窗口标题、快捷方式、任务栏都叫「译读 · 英文阅读器」，图标由 make_icon.py 生成。
+    窗口标题、快捷方式、任务栏都叫「Yidu」，图标由 tools/make_icon.cjs 生成。
     改名字只需要改 APP_TITLE；改图标替换 icon.ico / static/brand.png 后重新打包。
 
 两个容易踩的坑（已修）：
@@ -27,7 +27,7 @@ import time
 import webbrowser
 
 # 品牌信息：改这里就能改窗口标题 / 提示
-APP_TITLE = "译读 · 英文阅读器"
+APP_TITLE = "Yidu"
 
 # 与 static/style.css 的 --bg / --text / --border 保持一致。
 # 标题栏用 Windows 11 的 DWMWA_CAPTION_COLOR 直接染成同一个颜色，
